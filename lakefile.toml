@@ -1,0 +1,10 @@
+name = "zap"
+version = "0.1.0"
+defaultTargets = ["zap"]
+
+[[lean_lib]]
+name = "Zap"
+
+[[lean_exe]]
+name = "zap"
+root = "Main"

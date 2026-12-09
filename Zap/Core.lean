@@ -295,4 +295,14 @@ partial def subtype : Core.Ty → Core.Ty → Checker SAT.Constr
 
 infixl:40 " ≺: " => subtype
 
+mutual
+
+  def synthesise : Ctx → Term → Checker (SAT.Constr × Core.Ty)
+    | _ => sorry
+
+  def check : Ctx → Term → Core.Ty → Checker SAT.Constr
+    | _ => sorry
+
+end
+
 end Check

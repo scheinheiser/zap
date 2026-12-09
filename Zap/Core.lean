@@ -1,4 +1,4 @@
--- implemented following https://arxiv.org/pdf/2010.07763
+-- implemented following [Refinement Types: A Tutorial](https://arxiv.org/pdf/2010.07763)
 import Std.Data.HashMap
 
 open Lean
@@ -145,7 +145,7 @@ instance : Repr Term where
   reprPrec := reprBTerm
 
 def rawBase : Base → Ty :=
-  (.refined · (.known "__v" $ .bool true))
+  (.refined · (.known "_" $ .bool true))
 
 -- NOTE: maybe generate fresh names?
 def rawConst : Const → Ty
@@ -169,17 +169,21 @@ inductive Constr where
   | pred (p : Core.Pred)
   | conj (c₁ : Constr) (c₂ : Constr)
   | all  (x : String) (b : Core.Base) (p : Core.Pred) (c : Constr)
+  | «exists» (x : String) (b : Core.Base) (p : Core.Pred) (c : Constr)
 
 def reprBConstr : Constr → Nat → Format
   | .pred p, _ => repr p
   | .conj c₁ c₂, _ => (Format.paren $ reprBConstr c₁ 0) ⊕ "∧" ⊕ (Format.paren $ reprBConstr c₂ 0)
   | .all x b p c, _ => "∀" ++ x ⊕ ":" ⊕ repr b ++ "," ⊕ repr p ⊕ "→" ⊕ reprBConstr c 0
+  | .«exists» x b p c, _ => "∃" ++ x ⊕ ":" ⊕ repr b ++ "," ⊕ repr p ⊕ "→" ⊕ reprBConstr c 0
 
 instance : Repr Constr where
   reprPrec := reprBConstr
 
 def trueConstr : Constr :=
   .pred (.bool true)
+
+infix:60 " & " => Constr.conj
 
 end SAT
 
@@ -211,6 +215,14 @@ where
     | .bin b l r, y, z =>    .bin b (subP l y z) (subP r y z)
     | .cond c t? f?, y, z => .cond (subP c y z) (subP t? y z) (subP f? y z)
     | .app f ps, y, z =>     .app f (ps.map (subP · y z))
+
+def toAll : String → Core.Ty → SAT.Constr → SAT.Constr
+  | x₁, .refined b (.known x₂ p), c => .all x₁ b (sub.subP p x₂ x₁) c
+  | _, _, c => c
+
+def toExists : String → Core.Ty → SAT.Constr → SAT.Constr
+  | x₁, .refined b (.known x₂ p), c => .«exists» x₁ b (sub.subP p x₂ x₁) c
+  | _, _, c => c
 
 -- a context that maps variables to types.
 abbrev Ctx := HashMap String Core.Ty
@@ -316,17 +328,16 @@ partial def subtype : Core.Ty → Core.Ty → Checker SAT.Constr
     pure $ .all v₁ b p₁ (.pred $ sub.subP p₂ v₂ v₁)
   | .arrow x₁ s₁ t₁, .arrow x₂ s₂ t₂ => do
     let c₁ ← subtype s₂ s₁
-    let c₂ ← subtype (sub t₁ x₁ x₂) t₂
-    pure $ .conj c₁ c₂
-  | .«exists» _ _ t₁, t₂
-  | t₁, .«exists» _ _ t₂ => subtype t₁ t₂
+    let c₂ ← toAll x₂ t₂ <$> subtype (sub t₁ x₁ x₂) t₂
+    pure $ c₁ & c₂
+  | .«exists» x s t₁, t => (toExists x s) <$> subtype t₁ t
   | t₁, t₂ => fail s!"Invalid subtyping: {repr t₁} ≺: {repr t₂}"
 
 infixl:40 " ≺: " => subtype
 
 mutual
 
-  def synth : Ctx → Core.Term → Checker (SAT.Constr × Core.Ty)
+  partial def synth : Ctx → Core.Term → Checker (SAT.Constr × Core.Ty)
     | ctx, .var v => do pure (SAT.trueConstr, ← ctx.lookup v)
     | _, .const c => pure (SAT.trueConstr, Core.rawConst c)
     | ctx, .annot e t => do
@@ -334,31 +345,34 @@ mutual
       let c ← check ctx e t
       pure (c, t)
     | ctx, .app e₁ e₂ => do
-      let (c₁, x, s, t) ←
+      let (c₁, x, s, t₂) ←
         match ← synth ctx e₁ with
         | (c₁, .arrow x s t) => pure (c₁, x, s, t)
-        | (c₁, .«exists» x s t) => pure (c₁, x, s, t)
+        | (c₁, .«exists» x _ (.arrow y s₂ t)) => pure (c₁, x, sub s₂ y x, sub t y x)
         | (_, t) => Core.expectErr (.inr "a function type") t
 
-      let c₂ ← check ctx e₂ s
-      pure (.conj c₁ c₂, .«exists» x s t)
+      match e₂ with
+      | .var y =>
+        let c₂ ← check ctx (.var y) s
+        pure (c₁ & c₂, sub t₂ x y)
+      | _ =>
+        let (_, t₁) ← synth ctx e₂
+        let c₂ ← t₁ ≺: s
+        pure (c₁ & c₂, .«exists» x t₁ t₂)
     | _, e => fail ∘ toString $ "Unexpected term in synthesis;" ++ nest 2 ("\n" ++ repr e)
 
-  def check : Ctx → Core.Term → Core.Ty → Checker SAT.Constr
-    | ctx, .lam x e, .arrow _ s t => check (ctx.push x s) e t
-    | ctx, .lam x e, .«exists» _ s t => check (ctx.push x s) e t
-    | ctx, .bind x e₁ e₂, t₂ => do
-      let (c₁, t₁) ← synth ctx e₁
-      let c₂ ← check (ctx.push x t₁) e₂ t₂
-      pure $ .conj c₁ (toAll x t₁ c₂)
+  partial def check : Ctx → Core.Term → Core.Ty → Checker SAT.Constr
+    | ctx, .lam x e, .arrow _ s t | ctx, .lam x e, .«exists» _ s t => do
+      let c ← check (ctx.push x s) e t
+      pure $ toAll x s c
+    | ctx, .bind x e₁ e₂, t => do
+      let (c₁, s) ← synth ctx e₁
+      let c₂ ← check (ctx.push x s) e₂ t
+      pure $ c₁ & (toAll x s c₂)
     | ctx, e, t => do
       let (c₁, s) ← synth ctx e
       let c₂ ← s ≺: t
-      pure $ .conj c₁ c₂
-  where
-    toAll : String → Core.Ty → SAT.Constr → SAT.Constr
-      | x₁, .refined b (.known x₂ p), c => .all x₁ b (sub.subP p x₂ x₁) c
-      | _, _, c => c
+      pure $ c₁ & c₂
 
 end
 

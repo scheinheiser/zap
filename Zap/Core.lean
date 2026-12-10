@@ -1,7 +1,8 @@
 -- implemented following [Refinement Types: A Tutorial](https://arxiv.org/pdf/2010.07763)
-import Std.Data.HashMap
+import Zap.Common
+import Zap.VC
 
-open Lean
+import Std.Data.HashMap
 open Std (HashMap)
 
 -- either a (typechecking) success or an error.
@@ -28,35 +29,12 @@ def fail (s : String) : Checker α :=
   .inr ∘ toString $
     "[ERROR]:" ++ Std.Format.nest 2 ("\n" ++ s)
 
--- similar to haskell's <+>.
-infixr:60 " ⊕ " => λ (l : Std.Format) (r : Std.Format) => l ++ " " ++ r
-
 namespace Core
 
 open Std Format
 
-inductive Bin where
-  | plus | sub | mul | div
-  | and  | or  | xor
-  | gt   | geq | lt  | leq | eq | neq
-  deriving BEq
-
-inductive Pred where
-  | var  (x : String)
-  | bool (b : Bool)
-  | num  (n : Int)
-  | bin  (b : Bin) (l r : Pred)
-  | cond (c : Pred) (t? : Pred) (f? : Pred)
-  | app  (f : String) (ps : List Pred)
-  deriving BEq
-
-inductive Base where
-  | int
-  | bool
-  deriving BEq
-
 inductive Reft where
-  | known (v : String) (p : Pred)
+  | known (v : String) (p : Predicate)
   deriving BEq
 
 inductive Ty where
@@ -80,36 +58,13 @@ inductive Term where
   | app   (f : Term)   (x : Term)
   | annot (e : Term)   (t : Ty)
 
-instance : Repr Bin where
-  reprPrec
-    | .plus, _ => "+"
-    | .sub, _ => "-"
-    | .mul, _ => "*"
-    | .div, _ => "/"
-    | .and, _ => "∧"
-    | .or, _ => "∨"
-    | .xor, _ | .neq, _ => "≠"
-    | .gt, _ => ">"
-    | .geq, _ => "≥"
-    | .lt, _ => "<"
-    | .leq, _ => "≤"
-    | .eq, _ => "="
+inductive Decl where
+  | decl (x : String) (b : Term)
 
-def reprBPred : Pred → Nat → Format
-  | .var x, _ => x
-  | .bool b, _ => repr b
-  | .num n, _ => repr n
-  | .bin op l r, _ => reprBPred l 0 ⊕ repr op ⊕ reprBPred r 0
-  | .cond c t? f?, _ => "if" ⊕ reprBPred c 0 ⊕ "then" ⊕ reprBPred t? 0 ⊕ "else" ⊕ reprBPred f? 0
-  | .app f ps, _ => f ⊕ (joinSep (ps.map (λ p => paren $ reprBPred p 0)) " ")
-
-instance : Repr Pred where
-  reprPrec := reprBPred
-
-instance : Repr Base where
-  reprPrec
-    | .int, _ => "Int"
-    | .bool, _ => "Bool"
+structure Program where
+  modName : String
+  sigs    : List (String × Ty)
+  decls   : List Decl
 
 instance : Repr Reft where
   reprPrec
@@ -144,6 +99,18 @@ def reprBTerm : Term → Nat → Format
 instance : Repr Term where
   reprPrec := reprBTerm
 
+instance : Repr Decl where
+  reprPrec
+    | .decl n b, _ => "fun" ⊕ n ⊕ "=" ⊕ repr b
+
+instance : Repr Program where
+  reprPrec
+    | { modName, sigs, decls }, _ =>
+      "module" ⊕ modName ++ "\n\n" ++ joinSep (sigs.map reprSig) "\n" ++ "\n" ++ joinSep (decls.map repr) "\n"
+  where
+    reprSig : (String × Ty) → Format
+      | (n, t) => "sig" ⊕ n ⊕ ":" ⊕ repr t
+
 def rawBase : Base → Ty :=
   (.refined · (.known "_" $ .bool true))
 
@@ -160,32 +127,6 @@ def expectErr (ex : Core.Ty ⊕ String) (got : Core.Ty) : Checker α :=
     "Typecheck error;" ++ nest 2 ("\nExpected:" ⊕ ex ++ "\nReceived:" ⊕ repr got)
 
 end Core
-
-namespace SAT
-
-open Std (Format)
-
-inductive Constr where
-  | pred (p : Core.Pred)
-  | conj (c₁ : Constr) (c₂ : Constr)
-  | all  (x : String) (b : Core.Base) (p : Core.Pred) (c : Constr)
-  | «exists» (x : String) (b : Core.Base) (p : Core.Pred) (c : Constr)
-
-def reprBConstr : Constr → Nat → Format
-  | .pred p, _ => repr p
-  | .conj c₁ c₂, _ => (Format.paren $ reprBConstr c₁ 0) ⊕ "∧" ⊕ (Format.paren $ reprBConstr c₂ 0)
-  | .all x b p c, _ => "∀" ++ x ⊕ ":" ⊕ repr b ++ "," ⊕ repr p ⊕ "→" ⊕ reprBConstr c 0
-  | .«exists» x b p c, _ => "∃" ++ x ⊕ ":" ⊕ repr b ++ "," ⊕ repr p ⊕ "→" ⊕ reprBConstr c 0
-
-instance : Repr Constr where
-  reprPrec := reprBConstr
-
-def trueConstr : Constr :=
-  .pred (.bool true)
-
-infix:60 " & " => Constr.conj
-
-end SAT
 
 namespace Check
 
@@ -205,7 +146,7 @@ def sub : Core.Ty → String → String → Core.Ty
     then .refined b (.known v p)
     else .refined b (.known v $ subP p y z)
 where
-  subP : Core.Pred → String → String → Core.Pred
+  subP : Predicate → String → String → Predicate
     | .bool b, _, _ => .bool b
     | .num n, _, _ => .num n
     | .var x, y, z =>
@@ -216,19 +157,21 @@ where
     | .cond c t? f?, y, z => .cond (subP c y z) (subP t? y z) (subP f? y z)
     | .app f ps, y, z =>     .app f (ps.map (subP · y z))
 
-def toAll : String → Core.Ty → SAT.Constr → SAT.Constr
+def toAll : String → Core.Ty → VC.Constr → VC.Constr
   | x₁, .refined b (.known x₂ p), c => .all x₁ b (sub.subP p x₂ x₁) c
   | _, _, c => c
 
-def toExists : String → Core.Ty → SAT.Constr → SAT.Constr
+def toExists : String → Core.Ty → VC.Constr → VC.Constr
   | x₁, .refined b (.known x₂ p), c => .«exists» x₁ b (sub.subP p x₂ x₁) c
   | _, _, c => c
 
 -- a context that maps variables to types.
 abbrev Ctx := HashMap String Core.Ty
 
+def Ctx.empty : Ctx := HashMap.emptyWithCapacity
 def Ctx.push : Ctx → String → Core.Ty → Ctx := HashMap.insert
 
+def Ctx.lookup? (c : Ctx) (v : String) : Option Core.Ty := c[v]?
 def Ctx.lookup (c : Ctx) (v : String) : Checker Core.Ty :=
   match c[v]? with
   | .none   => fail s!"Unknown variable '{v}'."
@@ -247,7 +190,7 @@ def wellformed? : Ctx → Core.Ty → Checker Core.Kind
     let _ ← wellformed? (ctx.push x s) t
     pure .star
 where
-  checkPred : Ctx → Core.Pred → Checker Core.Ty
+  checkPred : Ctx → Predicate → Checker Core.Ty
     | ctx, .var x  => ctx.lookup x
     | _, .bool _ => pure $ Core.rawBase .bool
     | _, .num _  => pure $ Core.rawBase .int
@@ -264,7 +207,7 @@ where
 
       pure $ Core.rawBase .bool
     | ctx, .app f ps => do
-      let rec decompose : List Core.Pred → Ctx → Core.Ty → Checker Core.Ty
+      let rec decompose : List Predicate → Ctx → Core.Ty → Checker Core.Ty
         | [ p ], _, .arrow _ l r => do
           let t ← checkPred ctx p;
           unless l == t do
@@ -292,7 +235,7 @@ where
         | t => Core.expectErr (.inl $ Core.rawBase .int) t
 
       pure $ Core.rawBase .int
-    | ctx, .bin .and l r | ctx, .bin .or l r | ctx, .bin .xor l r => do
+    | ctx, .bin .and l r | ctx, .bin .or l r => do
       let () ←
         match ← checkPred ctx l with
         | .refined .bool _ => pure ()
@@ -320,7 +263,7 @@ where
 
       pure $ Core.rawBase t
 
-partial def subtype : Core.Ty → Core.Ty → Checker SAT.Constr
+partial def subtype : Core.Ty → Core.Ty → Checker VC.Constr
   | .refined b (.known v₁ p₁), .refined b' (.known v₂ p₂) => do
     unless b == b' do
       Core.expectErr (.inl $ Core.rawBase b) (Core.rawBase b')
@@ -337,9 +280,9 @@ infixl:40 " ≺: " => subtype
 
 mutual
 
-  partial def synth : Ctx → Core.Term → Checker (SAT.Constr × Core.Ty)
-    | ctx, .var v => do pure (SAT.trueConstr, ← ctx.lookup v)
-    | _, .const c => pure (SAT.trueConstr, Core.rawConst c)
+  partial def synth : Ctx → Core.Term → Checker (VC.Constr × Core.Ty)
+    | ctx, .var v => do pure (VC.trueConstr, ← ctx.lookup v)
+    | _, .const c => pure (VC.trueConstr, Core.rawConst c)
     | ctx, .annot e t => do
       let _ ← wellformed? ctx t
       let c ← check ctx e t
@@ -361,8 +304,8 @@ mutual
         pure (c₁ & c₂, .«exists» x t₁ t₂)
     | _, e => fail ∘ toString $ "Unexpected term in synthesis;" ++ nest 2 ("\n" ++ repr e)
 
-  partial def check : Ctx → Core.Term → Core.Ty → Checker SAT.Constr
-    | ctx, .lam x e, .arrow _ s t | ctx, .lam x e, .«exists» _ s t => do
+  partial def check : Ctx → Core.Term → Core.Ty → Checker VC.Constr
+    | ctx, .lam x e, .arrow _ s t => do
       let c ← check (ctx.push x s) e t
       pure $ toAll x s c
     | ctx, .bind x e₁ e₂, t => do
@@ -375,5 +318,13 @@ mutual
       pure $ c₁ & c₂
 
 end
+
+def checkDecl : Ctx → Core.Decl → Checker (Ctx × VC.Constr)
+  | ctx, .decl n b =>
+    match ctx.lookup? n with
+    | .none => do
+      let (c, t) ← synth ctx b
+      pure (ctx.push n t, c)
+    | .some t => do pure (ctx, ← check ctx b t)
 
 end Check

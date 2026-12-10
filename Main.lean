@@ -13,5 +13,5 @@ def main : IO Unit := do
   let add_ty : Core.Ty := .arrow "x" (Core.rawBase .int) (.arrow "y" (Core.rawBase .int) $ .refined .int (.known "v" $ .bin .eq (.var "v") (.bin .plus (.var "x") (.var "y"))))
 
   match Check.check ([("add", add_ty)] |> HashMap.ofList) expr expected_ty with
-  | .inl c => IO.println $ repr c
+  | .inl c => IO.println $ Z3.ofConstr c
   | .inr e => IO.println e

@@ -9,6 +9,7 @@ inductive Constr where
   | conj (c₁ : Constr) (c₂ : Constr)
   | all  (x : String) (b : Base) (p : Predicate) (c : Constr)
   | «exists» (x : String) (b : Base) (p : Predicate) (c : Constr)
+  deriving BEq
 
 def reprBConstr : Constr → Nat → Format
   | .pred p, _ => repr p
@@ -46,25 +47,38 @@ def ofConstr (c : VC.Constr) : Expr :=
   let expr := wrap ∘ aux $ c
   info ++ "\n" ++ expr
 where
-  -- reduce the size of a constraint
-  simplify : VC.Constr → VC.Constr
-    | .conj (.pred (.bool true)) c => simplify c
-    | .conj c (.pred (.bool true)) => simplify c
-    | .conj c@(.pred (.bool false)) _ => simplify c
+  -- reduce the size of a constraint by simplifying the logic
+  simplify (c : VC.Constr) : VC.Constr :=
+    let rec ap : Nat → VC.Constr → VC.Constr → VC.Constr
+      | 0, c, _ => c
+      | fuel + 1, c, c_prev =>
+        if c == c_prev
+        then c
+        else ap fuel (simp c) c_prev
+    let first := simp c
+    ap 10 (simp first) c
+
+  simp : VC.Constr → VC.Constr
+    | .conj (.pred (.bool true)) c => simp c
+    | .conj c (.pred (.bool true)) => simp c
+    | .conj c@(.pred (.bool false)) _ => c
     | .conj _ c@(.pred (.bool false)) => c
-    | .conj l r => .conj (simplify l) (simplify r)
-    | .all x b p c => .all x b (simplifyPred p) (simplify c)
-    | .«exists» x b p c => .«exists» x b (simplifyPred p) (simplify c)
+    | .conj l r => .conj (simp l) (simp r)
+    | .all _ _ _ c@(.pred (.bool true)) => c
+    | .all x b p c => .all x b (simplifyPred p) (simp c)
+    | .«exists» x b p c => .«exists» x b (simplifyPred p) (simp c)
     | .pred p => .pred $ simplifyPred p
 
+  -- TODO: add an arithmetic simplifier?
+  -- reduce the size of a predicate by simplifying the logic
   simplifyPred : Predicate → Predicate
     | .bin .or  (.bool false) p
     | .bin .and (.bool true) p => simplifyPred p
     | .bin .or  p (.bool false)
     | .bin .and p (.bool true) => simplifyPred p
-    | .bin .or  (.bool true) _
+    | .bin .or  (.bool true) _  => .bool true
     | .bin .and (.bool false) _ => .bool false
-    | .bin .or  _ (.bool true)
+    | .bin .or  _ (.bool true)  => .bool true
     | .bin .and _ (.bool false) => .bool false
     | .cond (.bool true) t _ => simplifyPred t
     | .cond (.bool false) _ f => simplifyPred f

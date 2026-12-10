@@ -132,6 +132,7 @@ namespace Check
 
 open Std Format
 
+-- substitute a variable within a type
 def sub : Core.Ty → String → String → Core.Ty
   | .arrow x s t, y, z =>
     if x == y
@@ -177,9 +178,10 @@ def Ctx.lookup (c : Ctx) (v : String) : Checker Core.Ty :=
   | .none   => fail s!"Unknown variable '{v}'."
   | .some t => pure t
 
+-- check if a type is wellformed.
 def wellformed? : Ctx → Core.Ty → Checker Core.Kind
   | ctx, .refined bt (.known x p) => do
-    let _ ← checkPred (ctx.push x $ Core.rawBase bt) p;
+    let _ ← bool? <$> checkPred (ctx.push x $ Core.rawBase bt) p
     pure .base
   | ctx, .arrow x s t => do
     let _ ← wellformed? ctx s
@@ -190,6 +192,11 @@ def wellformed? : Ctx → Core.Ty → Checker Core.Kind
     let _ ← wellformed? (ctx.push x s) t
     pure .star
 where
+  bool? : Core.Ty → Checker Unit
+    | .refined .bool _ => pure ()
+    | t => Core.expectErr (.inl $ Core.rawBase .bool) t
+
+  -- standard typechecking for predicates
   checkPred : Ctx → Predicate → Checker Core.Ty
     | ctx, .var x  => ctx.lookup x
     | _, .bool _ => pure $ Core.rawBase .bool
@@ -263,6 +270,7 @@ where
 
       pure $ Core.rawBase t
 
+-- checks if t₁ is a subtype of t₂
 partial def subtype : Core.Ty → Core.Ty → Checker VC.Constr
   | .refined b (.known v₁ p₁), .refined b' (.known v₂ p₂) => do
     unless b == b' do
@@ -278,6 +286,7 @@ partial def subtype : Core.Ty → Core.Ty → Checker VC.Constr
 
 infixl:40 " ≺: " => subtype
 
+-- the main typechecking algorithm
 mutual
 
   partial def synth : Ctx → Core.Term → Checker (VC.Constr × Core.Ty)

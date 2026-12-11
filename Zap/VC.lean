@@ -23,7 +23,7 @@ instance : Repr Constr where
 def trueConstr : Constr :=
   .pred (.bool true)
 
-infix:60 " & " => Constr.conj
+infixl:60 " & " => Constr.conj
 
 end VC
 
@@ -37,6 +37,7 @@ def ofPred : Predicate → Expr
   | .var v  => v
   | .bool b => repr b
   | .num n => repr n
+  | .not p => paren $ "not" ⊕ ofPred p
   | .bin op l r => paren $ repr op ⊕ ofPred l ⊕ ofPred r
   | .cond c t? f? => paren $ "ite" ⊕ ofPred c ⊕ ofPred t? ⊕ ofPred f?
   | .app f ps => paren $ f ⊕ joinSep (ps.map ofPred) " "
@@ -65,6 +66,7 @@ where
     | .conj _ c@(.pred (.bool false)) => c
     | .conj l r => .conj (simp l) (simp r)
     | .all _ _ _ c@(.pred (.bool true)) => c
+    | .«exists» _ _ _ c@(.pred (.bool true)) => c
     | .all x b p c => .all x b (simplifyPred p) (simp c)
     | .«exists» x b p c => .«exists» x b (simplifyPred p) (simp c)
     | .pred p => .pred $ simplifyPred p
@@ -76,10 +78,12 @@ where
     | .bin .and (.bool true) p => simplifyPred p
     | .bin .or  p (.bool false)
     | .bin .and p (.bool true) => simplifyPred p
-    | .bin .or  (.bool true) _  => .bool true
-    | .bin .and (.bool false) _ => .bool false
-    | .bin .or  _ (.bool true)  => .bool true
-    | .bin .and _ (.bool false) => .bool false
+    | .bin .or  p@(.bool true) _
+    | .bin .and p@(.bool false) _ => p
+    | .bin .or  _ p@(.bool true)
+    | .bin .and _ p@(.bool false) => p
+    | .not (.not p) => simplifyPred p
+    | .not p => .not $ simplifyPred p
     | .cond (.bool true) t _ => simplifyPred t
     | .cond (.bool false) _ f => simplifyPred f
     | p => p

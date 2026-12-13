@@ -3,7 +3,23 @@ import Std.Data.HashMap
 
 open Std (HashMap)
 
-def main : IO Unit := do
+-- bool expected :: x:Bool → { b : Bool | b = ¬x }
+-- int expected :: { x : Int | x ≥ 0 } → { v : Int | x < v }
+-- rec expected :: { v : Int | 0 ≤ v ∧ 5 ≤ v }
+-- abs expected :: x:Int → { v : Int | 0 ≤ v ∧ x ≤ v }
+-- add :: x:Int → y:Int → { v : Int | v = x + y }
+-- sub :: x:Int → y:Int → { v : Int | v = x - y }
+-- leq :: x:Int → y:Int → { v : Bool | v = x ≤ y }
+def _bool_expected_ty : CT Core.Ty := do pure $ .arrow "x" (← Core.rawBase .bool) (.refined .bool (.known "b" (.bin .eq (.var "b") (.not (.var "x")))))
+def _int_expected_ty : CT Core.Ty := do pure $ .arrow "_" (.refined .int (.known "x" $ .bin .geq (.var "x") (.num 0))) (.refined .int (.known "v" $ .bin .lt (.var "x") (.var "v")))
+def _rec_expected_ty : CT Core.Ty := do pure $ .refined .int (.known "v" $ .bin .and (.bin .leq (.num 0) (.var "v")) (.bin .leq (.var "v") (.num 5)))
+def abs_expected_ty : CT Core.Ty := do pure $ .arrow "x" (← Core.rawBase .int) (.refined .int (.known "v" $ .bin .and (.bin .leq (.num 0) (.var "v")) (.bin .leq (.var "x") (.var "v"))))
+def add_ty : CT Core.Ty := do pure $ .arrow "x" (← Core.rawBase .int) (.arrow "y" (← Core.rawBase .int) $ .refined .int (.known "v" $ .bin .eq (.var "v") (.bin .plus (.var "x") (.var "y"))))
+def sub_ty : CT Core.Ty := do pure $ .arrow "x" (← Core.rawBase .int) (.arrow "y" (← Core.rawBase .int) $ .refined .int (.known "v" $ .bin .eq (.var "v") (.bin .sub (.var "x") (.var "y"))))
+def leq_ty : CT Core.Ty := do pure $ .arrow "x" (← Core.rawBase .int) (.arrow "y" (← Core.rawBase .int) $ .refined .bool (.known "v" $ .bin .eq (.var "v") (.bin .leq (.var "x") (.var "y"))))
+def geq_ty : CT Core.Ty := do pure $ .arrow "x" (← Core.rawBase .int) (.arrow "y" (← Core.rawBase .int) $ .refined .bool (.known "v" $ .bin .eq (.var "v") (.bin .geq (.var "x") (.var "y"))))
+
+def testExprs : CT Z3.Expr := do
   -- λ x. let one = 1 in add x one
   let _expr : Core.Term := .lam "x" (.bind false "one" (.const $ .int 1) (.app (.app (.var "add") (.var "x")) (.var "one")))
 
@@ -11,10 +27,10 @@ def main : IO Unit := do
   let _ifexpr : Core.Term := .lam "x" (.«if» (.var "x") (.const $ .bool false) (.const $ .bool true))
 
   -- sum :: n:Int → { v : Int | 0 ≤ v ∧ n ≤ v }
-  let sum_ty : Core.Ty := .arrow "n" (Core.rawBase .int) (.refined .int (.known "v" (.bin .and (.bin .leq (.num 0) (.var "v")) (.bin .leq (.var "n") (.var "v")))))
+  let sum_ty : Core.Ty := .arrow "n" (← Core.rawBase .int) (.refined .int (.known "v" (.bin .and (.bin .leq (.num 0) (.var "v")) (.bin .leq (.var "n") (.var "v")))))
 
   -- let rec sum = λ n. if (n ≤ 0) then 0 else (let n' = sub n 1 in let t' = sum n' in add n' t') in sum 5
-  let recexpr : Core.Term :=
+  let _recexpr : Core.Term :=
     .bind true "sum"
       (.annot
         (.lam "n" $
@@ -26,20 +42,21 @@ def main : IO Unit := do
         sum_ty)
       (.app (.var "sum") (.const $ .int 5))
 
-  -- bool expected :: x:Bool → { b : Bool | b = ¬x }
-  -- int expected :: { x : Int | x ≥ 0 } → { v : Int | x < v }
-  -- rec expected :: { v : Int | 0 ≤ v ∧ 5 ≤ v }
-  -- add :: x:Int → y:Int → { v : Int | v = x + y }
-  -- sub :: x:Int → y:Int → { v : Int | v = x - y }
-  -- leq :: x:Int → y:Int → { v : Bool | v = x ≤ y }
-  let _bool_expected_ty : Core.Ty := .arrow "x" (Core.rawBase .bool) (.refined .bool (.known "b" (.bin .eq (.var "b") (.not (.var "x")))))
-  let _int_expected_ty : Core.Ty := .arrow "_" (.refined .int (.known "x" $ .bin .geq (.var "x") (.num 0))) (.refined .int (.known "v" $ .bin .lt (.var "x") (.var "v")))
-  let rec_expected_ty : Core.Ty := .refined .int (.known "v" $ .bin .and (.bin .leq (.num 0) (.var "v")) (.bin .leq (.var "v") (.num 5)))
-  let add_ty : Core.Ty := .arrow "x" (Core.rawBase .int) (.arrow "y" (Core.rawBase .int) $ .refined .int (.known "v" $ .bin .eq (.var "v") (.bin .plus (.var "x") (.var "y"))))
-  let sub_ty : Core.Ty := .arrow "x" (Core.rawBase .int) (.arrow "y" (Core.rawBase .int) $ .refined .int (.known "v" $ .bin .eq (.var "v") (.bin .sub (.var "x") (.var "y"))))
-  let leq_ty : Core.Ty := .arrow "x" (Core.rawBase .int) (.arrow "y" (Core.rawBase .int) $ .refined .bool (.known "v" $ .bin .eq (.var "v") (.bin .leq (.var "x") (.var "y"))))
-  let geq_ty : Core.Ty := .arrow "x" (Core.rawBase .int) (.arrow "y" (Core.rawBase .int) $ .refined .bool (.known "v" $ .bin .eq (.var "v") (.bin .geq (.var "x") (.var "y"))))
+  -- λ x. if geq x 0 then x else sub 0 x
+  let absexpr : Core.Term :=
+    .lam "x" $
+      .«if» (.app (.app (.var "geq") (.var "x")) (.const $ .int 0))
+            (.var "x")
+            (.app (.app (.var "sub") (.const $ .int 0)) (.var "x"))
 
-  match StateT.run' (Check.check ([("add", add_ty), ("sub", sub_ty), ("leq", leq_ty), ("geq", geq_ty)] |> HashMap.ofList) recexpr rec_expected_ty) 0 with
-  | .inl c => IO.println ∘ Z3.ofConstr $ c
+  match StateT.run' (Check.check ([("add", ← add_ty), ("sub", ← sub_ty), ("leq", ← leq_ty), ("geq", ← geq_ty)] |> HashMap.ofList) absexpr (← abs_expected_ty)) 0 with
+  | .inl c => pure (Z3.ofConstr c)
+  | .inr e => fail e
+
+def main : IO Unit :=
+  match StateT.run' testExprs 0 with
+  | .inl c => IO.println c
   | .inr e => IO.println e
+
+#eval StateT.run' (do StateT.run' (Check.synth ([("sub", ← sub_ty), ("x", ← Core.rawBase .int)] |> HashMap.ofList) (.app (.var "sub") (.const $ .int 0))) 0) 0
+#eval StateT.run' (do StateT.run' (Check.synth ([("sub", ← sub_ty), ("x", ← Core.rawBase .int)] |> HashMap.ofList) (.app (.app (.var "sub") (.const $ .int 0)) (.var "x"))) 0) 0

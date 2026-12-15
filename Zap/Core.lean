@@ -11,39 +11,6 @@ instance : Functor (Prod α) where
   map
     | f, (x, y) => (x, f y)
 
--- either a (typechecking) success or an error.
-abbrev Checker α := Sum α String
-
-instance : Functor Checker where
-  map
-    | f, .inl x => .inl (f x)
-    | _, .inr e => .inr e
-
-instance : Applicative Checker where
-  pure := .inl
-
-  seq
-    | .inl f, v => f <$> (v ())
-    | .inr e, _ => .inr e
-
-instance : Monad Checker where
-  bind
-    | .inl v, f => f v
-    | .inr e, _ => .inr e
-
--- we wrap Checker with state to be able to produce fresh variables
-abbrev CT α := StateT Nat Checker α
-
-def fail (s : String) : CT α :=
-  StateT.lift ∘ .inr ∘ toString $
-    "[ERROR]:" ++ Std.Format.nest 2 ("\n" ++ s)
-
--- fresh var generator
-def fresh : CT String := do
-  let n ← get
-  set (n + 1)
-  pure s!"__t{n}"
-
 namespace Core
 
 open Std Format
@@ -129,19 +96,34 @@ instance : Repr Program where
     reprSig : (String × Ty) → Format
       | (n, t) => "sig" ⊕ n ⊕ ":" ⊕ repr t
 
--- a context that maps variables to types.
+-- either a (typechecking) success or an error.
+abbrev Checker α := Except String α
+
 abbrev Ctx := HashMap String Core.Ty
 
-def Ctx.empty : Ctx := HashMap.emptyWithCapacity
-def Ctx.push : Ctx → String → Core.Ty → Ctx := HashMap.insert
-def Ctx.pushAll (c : Ctx) : List (String × Core.Ty) → Ctx :=
-  (·.foldr (λ (x, s) c => c.push x s) c)
+-- we wrap Checker in a reader to more easily access the typing context
+abbrev CT α := ReaderT Ctx Checker α
 
-def Ctx.lookup? (c : Ctx) (v : String) : Option Core.Ty := c[v]?
-def Ctx.lookup (c : Ctx) (v : String) : CT Core.Ty :=
+def fail (s : String) : CT α :=
+  throw ∘ toString $
+    "[ERROR]:" ++ Std.Format.nest 2 ("\n" ++ s)
+
+-- fresh var generator
+def fresh : CT String := do
+  pure s!"__t{(← read).size}"
+
+def Ctx.empty : Ctx := HashMap.emptyWithCapacity
+def Ctx.push : Ctx → String → Ty → Ctx := HashMap.insert
+
+def Ctx.lookup? (c : Ctx) (v : String) : Option Ty := c[v]?
+def Ctx.lookup (c : Ctx) (v : String) : CT Ty :=
   match c[v]? with
   | .none   => fail s!"Unknown variable '{v}'."
   | .some t => pure t
+
+-- run an action having pushed x : t into the context.
+def Ctx.withVar (x : String) (t : Ty) (action : CT α) : CT α :=
+  withReader (·.push x t) action
 
 -- an unrefined base type.
 def rawBase (b : Base) : CT Ty := do
@@ -149,11 +131,11 @@ def rawBase (b : Base) : CT Ty := do
   pure $ .refined b (.known x $ .bool true)
 
 -- get a constant's type.
-def rawConst : Ctx → Const → CT Ty
-  | _, .int i => do
+def rawConst : Const → CT Ty
+  | .int i => do
     let var ← fresh
     pure $ .refined .int (.known var (.bin .eq (.num i) (.var var)))
-  | _, .bool b => do
+  | .bool b => do
     let var ← fresh
     let p :=
       if b
@@ -161,13 +143,13 @@ def rawConst : Ctx → Const → CT Ty
       else .not (.var var)
 
     pure $ .refined .bool (.known var p)
-  | ctx, .var v => do
+  | .var v => do
     -- we add to the variable's constraints rather than replace it
     let self : String → Core.Ty → Core.Ty
       | x, .refined b (.known v p) => .refined b (.known v $ .bin .and p (.bin .eq (.var v) (.var x)))
       | _, t => t
 
-    pure $ self v (← ctx.lookup v)
+    pure $ self v (← (← read).lookup v)
 
 def expectErr (ex : Core.Ty ⊕ String) (got : Core.Ty) : CT α :=
   let ex :=
@@ -217,13 +199,13 @@ def toAll : String → Core.Ty → VC.Constr → VC.Constr
   | _, _, c => c
 
 -- check if a type is wellformed.
-partial def wellformed? : Ctx → Core.Ty → CT Core.Kind
-  | ctx, .refined bt (.known x p) => do
-    let _ ← bool? <$> checkPred (ctx.push x $ ← Core.rawBase bt) p
+partial def wellformed? : Core.Ty → CT Core.Kind
+  | .refined bt (.known x p) => do
+    let _ ← bool? <$> Ctx.withVar x (← Core.rawBase bt) (checkPred p)
     pure .base
-  | ctx, .arrow x s t => do
-    let _ ← wellformed? ctx s
-    let _ ← wellformed? (ctx.push x s) t
+  | .arrow x s t => do
+    let _ ← wellformed? s
+    let _ ← Ctx.withVar x s (wellformed? t)
     pure .star
 where
   bool? : Core.Ty → CT Unit
@@ -231,68 +213,65 @@ where
     | t => do Core.expectErr (.inl $ ← Core.rawBase .bool) t
 
   -- standard typechecking for predicates
-  checkPred : Ctx → Predicate → CT Core.Ty
-    | ctx, .var x  => ctx.lookup x
-    | _, .bool _ => do pure $ ← Core.rawBase .bool
-    | _, .num _  => do pure $ ← Core.rawBase .int
-    | ctx, .cond c t? f? => do
-      let _ ← isType ctx c (.inl .bool)
-      let ret₁ ← checkPred ctx t?
-      let ret₂ ← checkPred ctx f?
+  checkPred : Predicate → CT Core.Ty
+    | .var x  => do (← read).lookup x
+    | .bool _ => Core.rawBase .bool
+    | .num _  => Core.rawBase .int
+    | .cond c t? f? => do
+      let _ ← isType c (.inl .bool)
+      let ret₁ ← checkPred t?
+      let ret₂ ← checkPred f?
       unless ret₁ == ret₂ do
         Core.expectErr (.inl ret₁) ret₂
 
       Core.rawBase .bool
-    | ctx, .app f ps => do
-      let rec decompose : List Predicate → Ctx → Core.Ty → CT Core.Ty
-        | [ p ], _, .arrow _ l r => do
-          let t ← checkPred ctx p;
+    | .app f ps => do
+      let rec decompose : List Predicate → Core.Ty → CT Core.Ty
+        | [ p ], .arrow _ l r => do
+          let t ← checkPred p;
           unless l == t do
             Core.expectErr (.inl l) t
 
           pure r
-        | p :: ps, ctx, .arrow x l r => do
-          let t ← checkPred (ctx.push x l) p
-          unless l == t do
-            Core.expectErr (.inl l) t
+        | p :: ps, .arrow x s₀ t => do
+          let s₁ ← Ctx.withVar x s₀ (checkPred p)
+          unless s₀ == s₁ do
+            Core.expectErr (.inl s₀) t
 
-          decompose ps (ctx.push x l) r
-        | _, _, _ => fail "Expected more arguments." -- TODO: better error reporting here
+          Ctx.withVar x s₀ (decompose ps t)
+        | _, _ => fail "Expected more arguments." -- TODO: better error reporting here
 
-      decompose ps ctx (← ctx.lookup f)
-    | ctx, .not p => do
-      let _ ← isType ctx p (.inl .bool)
-
-      Core.rawBase .bool
-    | ctx, .bin .plus l r | ctx, .bin .sub l r | ctx, .bin .mul l r | ctx, .bin .div l r => do
-      let _ ← isType ctx l (.inl .int)
-      let _ ← isType ctx r (.inl .int)
+      decompose ps (← (← read).lookup f)
+    | .not p => isType p (.inl .bool) *> Core.rawBase .bool
+    | .bin .plus l r | .bin .sub l r | .bin .mul l r | .bin .div l r => do
+      let _ ← isType l (.inl .int)
+      let _ ← isType r (.inl .int)
 
       Core.rawBase .int
-    | ctx, .bin .and l r | ctx, .bin .or l r => do
-      let _ ← isType ctx l (.inl .bool)
-      let _ ← isType ctx r (.inl .bool)
+    | .bin .and l r | .bin .or l r => do
+      let _ ← isType l (.inl .bool)
+      let _ ← isType r (.inl .bool)
 
       Core.rawBase .bool
-    | ctx, .bin .gt l r | ctx, .bin .geq l r | ctx, .bin .lt l r | ctx, .bin .leq l r | ctx, .bin .eq l r | ctx, .bin .neq l r => do
-      let t ← isType ctx l (.inr "a base type, e.g. Int.")
-      let t' ← isType ctx r (.inr "a base type, e.g. Int.")
+    | .bin .gt l r | .bin .geq l r | .bin .lt l r | .bin .leq l r | .bin .eq l r | .bin .neq l r => do
+      let t ← isType l (.inr "a base type, e.g. Int.")
+      let t' ← isType r (.inr "a base type, e.g. Int.")
       unless t == t' do
-        Core.expectErr (.inl $ ← Core.rawBase t) (← Core.rawBase t')
+        Core.expectErr (.inl (← Core.rawBase t)) (← Core.rawBase t')
 
       Core.rawBase .bool
 
   -- check that a predicate is of a specific base type or that a predicate is a base type.
-  isType : Ctx → Predicate → (Base ⊕ String) → CT Base
-    | ctx, p, .inl b => do
-      match ← checkPred ctx p with
+  isType : Predicate → (Base ⊕ String) → CT Base
+    | p, .inl b => do
+      match ← checkPred p with
       | .refined b' _ =>
         if b == b'
         then pure b
-        else Core.expectErr (.inl $ ← Core.rawBase b) (← Core.rawBase b')
-      | t => Core.expectErr (.inl $ ← Core.rawBase b) t
-    | ctx, p, .inr s => do
-      match ← checkPred ctx p with
+        else Core.expectErr (.inl (← Core.rawBase b)) (← Core.rawBase b')
+      | t => Core.expectErr (.inl (← Core.rawBase b)) t
+    | p, .inr s => do
+      match ← checkPred p with
       | .refined b _ => pure b
       | t => Core.expectErr (.inr s) t
 
@@ -314,59 +293,50 @@ infixl:40 " ≺: " => subtype
 -- the main typechecking algorithm
 mutual
 
-  partial def synth : Ctx → Core.Term → CT (VC.Constr × Core.Ty)
-    | ctx, .const c => do pure (VC.trueConstr, ← rawConst ctx c)
-    | ctx, .annot e t => do
-      let _ ← wellformed? ctx t
-      let c ← check ctx e t
+  partial def synth : Core.Term → CT (VC.Constr × Core.Ty)
+    | .const c => do pure (VC.trueConstr, ← rawConst c)
+    | .annot e t => do
+      let _ ← wellformed? t
+      let c ← check e t
       pure (c, t)
-    | ctx, .app e₁ e₂ => do
-      let (ctx, c₁, x, s, t₂) ←
-        match ← synth ctx e₁ with
-        | (c₁, .arrow x s t) => pure (ctx, c₁, x, s, t)
+    | .app e₁ e₂ => do
+      let (c₁, x, s, t₂) ←
+        match ← synth e₁ with
+        | (c₁, .arrow x s t) => pure (c₁, x, s, t)
         | (_, t) => Core.expectErr (.inr "a function type") t
 
-      let c₂ ← check ctx (.const e₂) s
+      let c₂ ← check (.const e₂) s
       pure (c₁ & c₂, sub t₂ x e₂)
-    | _, e => fail ∘ toString $ "Unexpected term in synthesis;" ++ nest 2 ("\n" ++ repr e)
+    | e => fail ∘ toString $ "Unexpected term in synthesis;" ++ nest 2 ("\n" ++ repr e)
 
-  partial def check : Ctx → Core.Term → Core.Ty → CT VC.Constr
-    | ctx, .lam x e, .arrow y s t => do
-      let c ← check (ctx.push x s) e (sub t y (.var x))
+  partial def check : Core.Term → Core.Ty → CT VC.Constr
+    | .lam x e, .arrow y s t => do
+      let c ← Ctx.withVar x s (check e (sub t y $ .var x))
       pure $ toAll x s c
-    | ctx, .bind false x e₁ e₂, t => do
-      let (c₁, s) ← synth ctx e₁
-      let c₂ ← check (ctx.push x s) e₂ t
+    | .bind false x e₁ e₂, t => do
+      let (c₁, s) ← synth e₁
+      let c₂ ← Ctx.withVar x s (check e₂ t)
       pure $ c₁ & (toAll x s c₂)
-    | ctx, .bind true x (.annot e₁ t₁) e₂, t₂ => do
-      let ctx := ctx.push x t₁
-      let c₁ ← check ctx e₁ t₁
-      let c₂ ← check ctx e₂ t₂
+    | .bind true x (.annot e₁ t₁) e₂, t₂ => do
+      let c₁ ← Ctx.withVar x t₁ (check e₁ t₁)
+      let c₂ ← Ctx.withVar x t₁ (check e₂ t₂)
       pure $ c₁ & c₂
-    | _, .bind true _ _ _, _ => fail "Expected annotated expression in let rec."
-    | ctx, .«if» c t? f?, t => do
-      -- t? can only occur when x is true, hence why we add that info to the context with y (a dummy variable, it could be any type)
-      -- we do the same thing for f?, but with x as false
+    | .bind true _ _ _, _ => fail "Expected annotated expression in let rec."
+    | .«if» c t? f?, t => do
+      -- t? can only occur when c is true, hence why we add that info to the context with y (a dummy variable, it could be any type)
+      -- we do the same thing for f?, but with c as false
       let y ← fresh
-      let _ ← check ctx (.const c) (← Core.rawBase .bool)
+      let _ ← check (.const c) (← Core.rawBase .bool)
       let refine := (.refined .int $ .known y ·)
 
-      let c₁ ← toAll y (refine $ sub.toPred c) <$> check ctx t? t
-      let c₂ ← toAll y (refine (.not $ sub.toPred c)) <$> check ctx f? t
+      let c₁ ← toAll y (refine $ sub.toPred c) <$> check t? t
+      let c₂ ← toAll y (refine (.not $ sub.toPred c)) <$> check f? t
       pure $ c₁ & c₂
-    | ctx, e, t => do
-      let (c₁, s) ← synth ctx e
+    | e, t => do
+      let (c₁, s) ← synth e
       let c₂ ← s ≺: t
       pure $ c₁ & c₂
 
 end
-
-def checkDecl : Ctx → Core.Decl → CT (Ctx × Core.Ty × VC.Constr)
-  | ctx, .decl n b =>
-    match ctx.lookup? n with
-    | .none => do
-      let (c, t) ← synth ctx b
-      pure (ctx.push n t, t, c)
-    | .some t => do pure (ctx, t, ← check ctx b t)
 
 end Check

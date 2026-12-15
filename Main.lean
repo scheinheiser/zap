@@ -2,6 +2,7 @@ import Zap
 import Std.Data.HashMap
 
 open Std (HashMap)
+open Core
 
 -- bool expected :: x:Bool → { b : Bool | b = ¬x }
 -- int expected :: { x : Int | x ≥ 0 } → { v : Int | x < v }
@@ -51,11 +52,11 @@ def testExprs : CT Z3.Expr := do
             (.const $ .var "x")
             (.app (.app (.const $ .var "sub") (.int 0)) (.var "x"))
 
-  match StateT.run' (Check.check ([("add", ← add_ty), ("sub", ← sub_ty), ("leq", ← leq_ty), ("geq", ← geq_ty)] |> HashMap.ofList) _absexpr (← _abs_expected_ty)) 0 with
-  | .inl c => pure (Z3.ofConstr c)
-  | .inr e => fail e
+  match ReaderT.run (Check.check _absexpr (← _abs_expected_ty)) ([("add", ← add_ty), ("sub", ← sub_ty), ("leq", ← leq_ty), ("geq", ← geq_ty)] |> HashMap.ofList) with
+  | .ok c => pure (Z3.ofConstr c)
+  | .error e => fail e
 
 def main : IO Unit :=
-  match StateT.run' testExprs 0 with
-  | .inl c => IO.println c
-  | .inr e => IO.println e
+  match ReaderT.run testExprs Ctx.empty with
+  | .ok c => IO.println c
+  | .error e => IO.println e

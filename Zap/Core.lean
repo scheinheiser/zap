@@ -27,7 +27,7 @@ instance : Monad Checker where
     | .inl v, f => f v
     | .inr e, _ => .inr e
 
--- TODO: couple Nat with Ctx
+-- TODO: couple Nat with Ctx so that i don't have to pass it into everything
 -- we wrap Checker with state to be able to produce fresh variables
 abbrev CT α := StateT Nat Checker α
 
@@ -62,10 +62,10 @@ inductive Kind where
 inductive Const where
   | int (i : Int)
   | bool (b : Bool)
+  | var (v : String)
 
 inductive Term where
   | const (c : Const)
-  | var   (v : String)
   | bind  (rec? : Bool) (x : String) (v n : Term)
   | lam   (x : String) (b : Term)
   | app   (f : Term)   (x : Term)
@@ -102,10 +102,10 @@ instance : Repr Const where
   reprPrec
     | .int i, _ => repr i
     | .bool b, _ => repr b
+    | .var v, _ => v
 
 def reprBTerm : Term → Nat → Format
   | .const c, _ => repr c
-  | .var x, _ => x
   | .bind rec? x v n, n' => (wrap? n') $ "let" ++ (if rec? then " rec" else "") ⊕ x ⊕ "=" ⊕ reprBTerm v 10 ⊕ "in\n" ++ reprBTerm n 0
   | .lam x b, n => (wrap? n) $ "λ" ⊕ x ++ "." ⊕ reprBTerm b 10
   | .app f x, n => (wrap? n) $ reprBTerm f 10 ⊕ reprBTerm x 10
@@ -129,36 +129,6 @@ instance : Repr Program where
     reprSig : (String × Ty) → Format
       | (n, t) => "sig" ⊕ n ⊕ ":" ⊕ repr t
 
-def rawBase (b : Base) : CT Ty := do
-  let x ← fresh
-  pure $ .refined b (.known x $ .bool true)
-
-def rawConst : Const → CT Ty
-  | .int i => do
-    let var ← fresh
-    pure $ .refined .int (.known var (.bin .eq (.num i) (.var var)))
-  | .bool b => do
-    let var ← fresh
-    let p :=
-      if b
-      then .var var
-      else .not (.var var)
-
-    pure $ .refined .bool (.known var p)
-
-def refine : Base → String → Predicate → Core.Ty
-  | b, x, p => .refined b (.known x p)
-
-def expectErr (ex : Core.Ty ⊕ String) (got : Core.Ty) : CT α :=
-  let ex :=
-    match ex with
-    | .inl t => repr t
-    | .inr s => s
-  fail ∘ toString $
-    "Typecheck error;" ++ nest 2 ("\nExpected:" ⊕ ex ++ "\nReceived:" ⊕ repr got)
-
-end Core
-
 -- a context that maps variables to types.
 abbrev Ctx := HashMap String Core.Ty
 
@@ -173,50 +143,92 @@ def Ctx.lookup (c : Ctx) (v : String) : CT Core.Ty :=
   | .none   => fail s!"Unknown variable '{v}'."
   | .some t => pure t
 
+def rawBase (b : Base) : CT Ty := do
+  let x ← fresh
+  pure $ .refined b (.known x $ .bool true)
+
+def rawConst : Ctx → Const → CT Ty
+  | _, .int i => do
+    let var ← fresh
+    pure $ .refined .int (.known var (.bin .eq (.num i) (.var var)))
+  | _, .bool b => do
+    let var ← fresh
+    let p :=
+      if b
+      then .var var
+      else .not (.var var)
+
+    pure $ .refined .bool (.known var p)
+  | ctx, .var v => do
+    let self : String → Core.Ty → Core.Ty
+      | x, .refined b (.known v p) => .refined b (.known v $ .bin .and p (.bin .eq (.var v) (.var x)))
+      | _, t => t
+
+    pure $ self v (← ctx.lookup v)
+
+def refine : Base → String → Predicate → Core.Ty
+  | b, x, p => .refined b (.known x p)
+
+def expectErr (ex : Core.Ty ⊕ String) (got : Core.Ty) : CT α :=
+  let ex :=
+    match ex with
+    | .inl t => repr t
+    | .inr s => s
+  fail ∘ toString $
+    "Typecheck error;" ++ nest 2 ("\nExpected:" ⊕ ex ++ "\nReceived:" ⊕ repr got)
+
+end Core
+
 namespace Check
 
-open Std Format
+open Std Format Core
 
+-- TODO: substitute for constants, not just variables. i.e. sub : Core.Ty → String → Const → Core.Ty
 -- substitute a variable within a type
-partial def sub : Core.Ty → String → String → Core.Ty
+partial def sub : Core.Ty → String → Core.Const → Core.Ty
   | .arrow x s t, y, z =>
     if x == y
-    then .arrow z (sub s x z) t
+    then .arrow y (sub s x z) t
     else .arrow x (sub s y z) (sub t y z)
   | .«exists» vars t, y, z =>
     let (x, s) := vars.head
     if x == y
-    then .«exists» ⟨ (z, sub s x z), vars.tail.map (λ (w, s₁) => (w, sub s₁ x z)) ⟩ t
+    then .«exists» ⟨ (y, sub s x z), vars.tail.map (λ (w, s₁) => (w, sub s₁ x z)) ⟩ t
     else .«exists» ⟨ (x, sub s y z), vars.tail.map (λ (w, s₁) => (w, sub s₁ y z)) ⟩ (sub t y z)
   | .refined b (.known v p), y, z =>
     if v == y
     then .refined b (.known v p)
     else .refined b (.known v $ subP p y z)
 where
-  subP : Predicate → String → String → Predicate
+  subP : Predicate → String → Core.Const → Predicate
     | .bool b, _, _ => .bool b
     | .num n, _, _ => .num n
     | .var x, y, z =>
       if x == y
-      then .var z
+      then toPred z
       else .var x
     | .not p, y, z => .not (subP p y z)
     | .bin b l r, y, z =>    .bin b (subP l y z) (subP r y z)
     | .cond c t? f?, y, z => .cond (subP c y z) (subP t? y z) (subP f? y z)
     | .app f ps, y, z =>     .app f (ps.map (subP · y z))
 
+  toPred : Core.Const → Predicate
+    | .var v => .var v
+    | .int i => .num i
+    | .bool b => .bool b
+
 mutual
 
   partial def toAll : String → Core.Ty → VC.Constr → VC.Constr
-    | x₁, .refined b (.known x₂ p), c => .all x₁ b (sub.subP p x₂ x₁) c
+    | x₁, .refined b (.known x₂ p), c => .all x₁ b (sub.subP p x₂ (.var x₁)) c
     | x₁, .«exists» rv (.refined b (.known x₂ p)), c =>
-      .all x₁ b (sub.subP p x₂ x₁) $ rv.toList.foldr (Function.uncurry toExists) c
+      .all x₁ b (sub.subP p x₂ (.var x₁)) $ rv.toList.foldr (Function.uncurry toExists) c
     | _, _, c => c
 
   partial def toExists : String → Core.Ty → VC.Constr → VC.Constr
-    | x₁, .refined b (.known x₂ p), c => .«exists» x₁ b (sub.subP p x₂ x₁) c
+    | x₁, .refined b (.known x₂ p), c => .«exists» x₁ b (sub.subP p x₂ (.var x₁)) c
     | x₁, .«exists» rv (.refined b (.known x₂ p)), c =>
-      .«exists» x₁ b (sub.subP p x₂ x₁) $ rv.toList.foldr (Function.uncurry toExists) c
+      .«exists» x₁ b (sub.subP p x₂ (.var x₁)) $ rv.toList.foldr (Function.uncurry toExists) c
     | _, _, c => c
 
 end
@@ -313,12 +325,12 @@ where
 partial def subtype : Core.Ty → Core.Ty → CT VC.Constr
   | .refined b (.known v₁ p₁), .refined b' (.known v₂ p₂) => do
     unless b == b' do
-      Core.expectErr (.inl $ ← Core.rawBase b) (← Core.rawBase b')
+      Core.expectErr (.inl (← Core.rawBase b)) (← Core.rawBase b')
 
-    pure $ .all v₁ b p₁ (.pred $ sub.subP p₂ v₂ v₁)
+    pure $ .all v₁ b p₁ (.pred $ sub.subP p₂ v₂ (.var v₁))
   | .arrow x₁ s₁ t₁, .arrow x₂ s₂ t₂ => do
     let c₁ ← subtype s₂ s₁
-    let c₂ ← toAll x₂ t₂ <$> subtype (sub t₁ x₁ x₂) t₂
+    let c₂ ← toAll x₂ t₂ <$> subtype (sub t₁ x₁ (.var x₂)) t₂
     pure $ c₁ & c₂
   | .«exists» vars t₁, t => (toExistsFromVars vars) <$> subtype t₁ t
   | t₁, t₂ => fail s!"Invalid subtyping: {repr t₁} ≺: {repr t₂}"
@@ -329,35 +341,36 @@ infixl:40 " ≺: " => subtype
 mutual
 
   partial def synth : Ctx → Core.Term → CT (VC.Constr × Core.Ty)
-    | ctx, .var v => do
-      let self : String → Core.Ty → Core.Ty
-        | x, .refined b (.known v p) => .refined b (.known v $ .bin .and p (.bin .eq (.var v) (.var x)))
-        | _, t => t
-
-      pure (VC.trueConstr, self v (← ctx.lookup v))
-    | _, .const c => do
-      let c ← Core.rawConst c
-      pure (VC.trueConstr, c)
+    | ctx, .const c => do pure (VC.trueConstr, ← rawConst ctx c)
     | ctx, .annot e t => do
       let _ ← wellformed? ctx t
       let c ← check ctx e t
       pure (c, t)
     | ctx, .app e₁ e₂ => do
-      let (prev, ctx, c₁, x, s, t₂) ←
+      let (prev?, ctx, c₁, x, s, t₂) ←
         match ← synth ctx e₁ with
-        | (c₁, .arrow x s t) => pure (⟨ (x, s), [] ⟩, ctx, c₁, x, s, t)
-        | (c₁, .«exists» vars (.arrow y s₂ t)) => pure (vars, ctx.pushAll vars.toList, c₁, y, s₂, t) -- we record the existential variable in the context.
+        | (c₁, .arrow x s t) => pure (.none, ctx, c₁, x, s, t)
+        | (c₁, .«exists» vars (.arrow y s₂ t)) => pure (.some vars, ctx.pushAll vars.toList, c₁, y, s₂, t) -- we record the existential variables in the context.
         | (_, t) => Core.expectErr (.inr "a function type") t
 
       -- if e₁ is applied to an abitrary expression e₂, we synthesise the type & check that it is subsumed by the domain.
       let (c₂, t₁) ← synth ctx e₂
       let c₃ ← t₁ ≺: s
-      pure (toExistsFromVars (prev.cons (x, t₁)) $ c₁ & c₂ & c₃, .«exists» (prev.cons (x, t₁)) t₂)
+
+      -- TODO: leaving t₂ unchanged in the expression case is probably an issue
+      -- sub the codomain if possible.
+      let t₂ :=
+        match e₂ with
+        | .const c => sub t₂ x c
+        | _ => t₂
+
+      let prev := Option.getD ((·.cons (x, t₁)) <$> prev?) ⟨ (x, t₁), [] ⟩
+      pure (toExistsFromVars prev $ c₁ & c₂ & c₃, .«exists» prev t₂)
     | _, e => fail ∘ toString $ "Unexpected term in synthesis;" ++ nest 2 ("\n" ++ repr e)
 
   partial def check : Ctx → Core.Term → Core.Ty → CT VC.Constr
     | ctx, .lam x e, .arrow y s t => do
-      let c ← check (ctx.push x s) e (sub t y x)
+      let c ← check (ctx.push x s) e (sub t y (.var x))
       pure $ toAll x s c
     | ctx, .bind false x e₁ e₂, t => do
       let (c₁, s) ← synth ctx e₁
@@ -369,15 +382,15 @@ mutual
       let c₂ ← check ctx e₂ t₂
       pure $ c₁ & c₂
     | _, .bind true _ _ _, _ => fail "Expected annotated expression in let rec."
-    | ctx, .«if» (.var x) t? f?, t => do
+    | ctx, .«if» (.const c) t? f?, t => do
       let y ← fresh
-      let _ ← check ctx (.var x) (← Core.rawBase .bool)
-      let refine' := Core.refine .int y
+      let _ ← check ctx (.const c) (← Core.rawBase .bool)
+      let refine' := Core.refine .bool y
 
       -- t? can only occur when x is true, hence why we add that info to the context with y (a dummy variable)
       -- we do the same thing for f?, but with x as false
-      let c₁ ← toAll y (refine' (.var x)) <$> check ctx t? t
-      let c₂ ← toAll y (refine' (.not $ .var x)) <$> check ctx f? t
+      let c₁ ← toAll y (refine' (.var y)) <$> check ctx t? t
+      let c₂ ← toAll y (refine' (.not $ .var y)) <$> check ctx f? t
       pure $ c₁ & c₂
     | ctx, .«if» cond t? f?, t => do
       -- if the condition isn't a variable, we check that it has a type that is subsumed by bool
@@ -385,7 +398,7 @@ mutual
       let z ← fresh
       let (c₁, s) ← synth ctx cond
       let c₂ ← s ≺: (← Core.rawBase .bool)
-      let c₃ ← toExists z s <$> check (ctx.push z s) (.«if» (.var z) t? f?) t
+      let c₃ ← toExists z s <$> check (ctx.push z s) (.«if» (.const $ .var z) t? f?) t
       pure $ c₁ & c₂ & c₃
     | ctx, e, t => do
       let (c₁, s) ← synth ctx e

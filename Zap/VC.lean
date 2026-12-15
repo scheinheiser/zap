@@ -1,3 +1,4 @@
+import Zap.Utils
 import Zap.Common
 
 namespace VC
@@ -91,11 +92,11 @@ where
   aux : VC.Constr → Expr
     | .pred p => ofPred p
     | .conj c₁ c₂ => paren $ "and" ⊕ aux c₁ ⊕ aux c₂
-    | .all x b p c => quant "forall" x b p c
-    | .«exists» x b p c => quant "exists" x b p c
+    | .all x b p c => quant "forall" "=>" x b p c
+    | .«exists» x b p c => quant "exists" "and" x b p c
 
-  quant : String → String → Base → Predicate → VC.Constr → Expr
-    | quant, x, b, p, c => paren $ quant ⊕ nest 1 ((paren ∘ paren) (x ⊕ repr b) ++ "\n" ++ paren ("=>" ⊕ ofPred p ⊕ aux c))
+  quant : String → String → String → Base → Predicate → VC.Constr → Expr
+    | quant, connector, x, b, p, c => paren $ quant ⊕ nest 1 ((paren ∘ paren) (x ⊕ repr b) ++ "\n" ++ paren (connector ⊕ ofPred p ⊕ aux c))
 
   wrap (e : Expr) : Expr := paren $ "assert" ⊕ e
   comment : Format → Format := (";" ⊕ ·)

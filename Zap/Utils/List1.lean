@@ -26,10 +26,10 @@ def List1.sequence [Monad m] : List1 (m α) → m (List1 α)
 where
   sequence [Monad m] : List (m α) → m (List α)
     | [] => pure []
-    | x₀ :: xs => do pure $ (← x₀) :: (← sequence xs)
+    | x :: xs => do pure $ (← x) :: (← sequence xs)
 
 def List1.map : List1 α → (α → β) → List1 β
-  | l, f => ⟨ f l.head, l.tail.map f ⟩
+  | l, f => f <$> l
 
 def List1.flatten : List1 (List1 α) → List1 α
   | ⟨ h, t ⟩ =>
@@ -37,5 +37,4 @@ def List1.flatten : List1 (List1 α) → List1 α
     ⟨ hh, ht ++ (t.map (·.toList)).flatten ⟩
 
 def List1.joinSep [ Std.ToFormat α ] : List1 α → Std.Format → Std.Format
-  | ⟨ h, [] ⟩, _ => Std.format h
-  | ⟨ h, l ⟩, sep => l.foldl (· ++ sep ++ Std.format ·) (Std.format h)
+  | l, sep => Std.Format.joinSep l.toList sep

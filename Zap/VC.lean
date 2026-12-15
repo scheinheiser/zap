@@ -9,14 +9,12 @@ inductive Constr where
   | pred (p : Predicate)
   | conj (c₁ : Constr) (c₂ : Constr)
   | all  (x : String) (b : Base) (p : Predicate) (c : Constr)
-  | «exists» (x : String) (b : Base) (p : Predicate) (c : Constr)
   deriving BEq
 
 def reprBConstr : Constr → Nat → Format
   | .pred p, _ => repr p
   | .conj c₁ c₂, _ => (paren $ reprBConstr c₁ 0) ⊕ "∧" ⊕ (paren $ reprBConstr c₂ 0)
   | .all x b p c, _ => "∀" ++ x ⊕ ":" ⊕ repr b ++ "," ⊕ repr p ⊕ "→" ⊕ reprBConstr c 0
-  | .«exists» x b p c, _ => "∃" ++ x ⊕ ":" ⊕ repr b ++ "," ⊕ repr p ⊕ "→" ⊕ reprBConstr c 0
 
 instance : Repr Constr where
   reprPrec := reprBConstr
@@ -67,9 +65,7 @@ where
     | .conj _ c@(.pred (.bool false)) => c
     | .conj l r => .conj (simp l) (simp r)
     | .all _ _ _ c@(.pred (.bool true)) => c
-    | .«exists» _ _ _ c@(.pred (.bool true)) => c
     | .all x b p c => .all x b (simplifyPred p) (simp c)
-    | .«exists» x b p c => .«exists» x b (simplifyPred p) (simp c)
     | .pred p => .pred $ simplifyPred p
 
   -- TODO: add an arithmetic simplifier?
@@ -93,7 +89,6 @@ where
     | .pred p => ofPred p
     | .conj c₁ c₂ => paren $ "and" ⊕ aux c₁ ⊕ aux c₂
     | .all x b p c => quant "forall" "=>" x b p c
-    | .«exists» x b p c => quant "exists" "and" x b p c
 
   quant : String → String → String → Base → Predicate → VC.Constr → Expr
     | quant, connector, x, b, p, c => paren $ quant ⊕ nest 1 ((paren ∘ paren) (x ⊕ repr b) ++ "\n" ++ paren (connector ⊕ ofPred p ⊕ aux c))

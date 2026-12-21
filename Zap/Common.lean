@@ -69,12 +69,3 @@ instance : Repr Base where
   reprPrec
     | .int, _ => "Int"
     | .bool, _ => "Bool"
-
-
-def Predicate.hasHorn? : Predicate → Bool
-  | .horn _ _ => true
-  | .var _ | .bool _ | .num _ => false
-  | .not p => p.hasHorn?
-  | .bin _ l r => l.hasHorn? || r.hasHorn?
-  | .cond c t? f? => c.hasHorn? || t?.hasHorn? || f?.hasHorn?
-  | .app _ ps => ps.any (·.hasHorn?)

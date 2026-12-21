@@ -31,6 +31,14 @@ open Std Format
 
 abbrev Expr := Format
 
+structure Program where
+  name   : String
+  kmap   : List (String × List Base)
+  constr : VC.Constr
+
+def rule (e : Expr) : Expr := paren $ "rule" ⊕ e
+def comment : Format → Format := (";" ⊕ ·)
+
 def ofPred : Predicate → Expr
   | .var v  => v
   | .bool b => repr b
@@ -41,11 +49,20 @@ def ofPred : Predicate → Expr
   | .app f ps => paren $ f ⊕ joinSep (ps.map ofPred) " "
   | .horn κ xs => paren $ κ ⊕ joinSep (xs.map repr) " "
 
+def ofKMap : List (String × (List Base)) → Expr
+  | [] => ""
+  | (κ, bs) :: rest =>
+    paren ("declare-rel" ⊕ κ ⊕ ofBaseList bs) ++ "\n" ++ ofKMap rest
+where
+  ofBaseList : List Base → Expr
+    | [] => "()"
+    | bs => paren (joinSep (bs.map repr) " ")
+
 def ofConstr (c : VC.Constr) : Expr :=
   let c := simplify c
   let info := comment $ repr c
-  let expr := wrap ∘ aux $ c
-  info ++ "\n" ++ expr
+  let expr := List.map (rule ∘ aux) ∘ flatten $ c
+  info ++ "\n" ++ joinSep expr "\n"
 where
   -- reduce the size of a constraint by simplifying the logic
   simplify (c : VC.Constr) : VC.Constr :=
@@ -68,7 +85,6 @@ where
     | .all x b p c => .all x b (simplifyPred p) (simp c)
     | .pred p => .pred $ simplifyPred p
 
-  -- TODO: add an arithmetic simplifier?
   -- reduce the size of a predicate by simplifying the logic
   simplifyPred : Predicate → Predicate
     | .bin .or  (.bool false) p
@@ -83,7 +99,18 @@ where
     | .not p => .not $ simplifyPred p
     | .cond (.bool true) t _ => simplifyPred t
     | .cond (.bool false) _ f => simplifyPred f
+    | .bin .plus (.num l) (.num r) => .num (l + r)
+    | .bin .sub (.num l) (.num r) => .num (l - r)
+    | .bin .mul (.num l) (.num r) => .num (l * r)
+    | .bin .div (.num l) (.num r) => .num (l / r)
     | p => p
+
+  flatten : VC.Constr → List VC.Constr
+    | .conj l@(.all _ _ _ _) r@(.all _ _ _ _) => flatten l ++ flatten r
+    | .all x b p (.conj l r) =>
+      flatten (.all x b p l) ++ flatten (.all x b p r)
+    | .all x b p c => (flatten c).map (λ c => .all x b p c)
+    | c => [ c ]
 
   aux : VC.Constr → Expr
     | .pred p => ofPred p
@@ -94,7 +121,11 @@ where
   quant : String → String → String → Base → Predicate → VC.Constr → Expr
     | quant, connector, x, b, p, c => paren $ quant ⊕ nest 1 ((paren ∘ paren) (x ⊕ repr b) ++ "\n" ++ paren (connector ⊕ ofPred p ⊕ aux c))
 
-  wrap (e : Expr) : Expr := paren $ "assert" ⊕ e
-  comment : Format → Format := (";" ⊕ ·)
+def Program.ofProgram (p : Program) : Expr :=
+  comment s!"generated from {p.name}.zap"
+  ++ "\n"   ++ "(set-logic HORN)"
+  ++ "\n\n" ++ ofKMap p.kmap
+  ++ "\n"   ++ ofConstr p.constr
+  ++ "\n\n" ++ "(check-sat)"
 
 end Z3

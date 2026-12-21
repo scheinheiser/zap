@@ -1,5 +1,6 @@
 -- implemented following [Refinement Types: A Tutorial](https://arxiv.org/pdf/2010.07763)
 import Zap.Common
+import Zap.Utils
 import Zap.VC
 
 import Std.Data.HashMap
@@ -9,6 +10,9 @@ open Std (HashMap)
 instance : Functor (Prod α) where
   map
     | f, (x, y) => (x, f y)
+
+def StateT.modify [Monad m] (f : σ → σ): StateT σ m Unit := do
+  set $ f (← get)
 
 namespace Core
 
@@ -36,12 +40,15 @@ inductive Term where
   | annot (e : Term)    (t : Ty)
   | «if»  (c : Const)   (t? f? : Term)
 
-inductive Decl where
-  | decl (x : String) (b : Term)
+instance : Inhabited Term where
+  default := .const $ .int 0
+
+abbrev Decl := String × Term
+abbrev Sig  := String × Ty
 
 structure Program where
   modName : String
-  sigs    : List (String × Ty)
+  sigs    : List Sig
   decls   : List Decl
 
 instance : Repr Reft where
@@ -77,23 +84,28 @@ instance : Repr Term where
 
 instance : Repr Decl where
   reprPrec
-    | .decl n b, _ => "fun" ⊕ n ⊕ "=" ⊕ repr b
+    | (n, b), _ => "fun" ⊕ n ⊕ "=" ⊕ repr b
 
 instance : Repr Program where
   reprPrec
     | { modName, sigs, decls }, _ =>
       "module" ⊕ modName ++ "\n\n" ++ joinSep (sigs.map reprSig) "\n" ++ "\n" ++ joinSep (decls.map repr) "\n"
   where
-    reprSig : (String × Ty) → Format
+    reprSig : Sig → Format
       | (n, t) => "sig" ⊕ n ⊕ ":" ⊕ repr t
 
 -- either a (typechecking) success or an error.
 abbrev Checker α := Except String α
 
-abbrev Ctx := HashMap String Core.Ty
+abbrev Ctx  := HashMap String Core.Ty
+abbrev KMap := HashMap String (List Base)
 
--- we wrap Checker in a reader to more easily access the typing context
-abbrev CT α := ReaderT Ctx Checker α
+-- we wrap Checker in a State to generate fresh variables and keep track of horn variables
+abbrev CT α := StateT (Ctx × KMap × Nat) Checker α
+
+def CT.ctx   : CT Ctx  := (·.fst) <$> get
+def CT.kmap  : CT KMap := (·.snd.fst) <$> get
+def CT.count : CT Nat  := (·.snd.snd) <$> get
 
 def fail (s : String) : CT α :=
   throw ∘ toString $
@@ -101,7 +113,11 @@ def fail (s : String) : CT α :=
 
 -- fresh var generator
 def freshVar (pre := "__t") : CT String := do
-  pure s!"{pre}{(← read).size}"
+  let n ← inc
+  pure s!"{pre}{n}"
+where
+  inc : CT Nat := do
+    StateT.modifyGet (λ (c, κ, n) => (n, (c, κ, n + 1)))
 
 def Ctx.empty : Ctx := HashMap.emptyWithCapacity
 def Ctx.push : Ctx → String → Ty → Ctx := HashMap.insert
@@ -113,15 +129,35 @@ def Ctx.lookup (c : Ctx) (v : String) : CT Ty :=
   | .some t => pure t
 
 -- run an action having pushed x : t into the context.
-def Ctx.withVar (x : String) (t : Ty) (action : CT α) : CT α :=
-  withReader (·.push x t) action
+def Ctx.withVar (x : String) (t : Ty) (action : CT α) : CT α := do
+  let (ctx, _, _) ← get
+  modify (λ (ctx, kmap, n) => (ctx.push x t, kmap, n))
+  let res ← action
+  modify (λ (_, kmap, n) => (ctx, kmap, n))
+  pure res
+
+-- run an action with an empty context
+def Ctx.withEmpty (action : CT α) : CT α := do
+  let copy ← get
+  set (Ctx.empty, copy.snd)
+  let res ← action
+  modify (λ (_, kmap, n) => (copy.fst, kmap, n))
+  pure res
+
+def KMap.empty : KMap := HashMap.emptyWithCapacity
+def KMap.push : KMap → String → List Base → KMap := HashMap.insert
+
+def KMap.lookup (kmap : KMap) (κ : String) : CT (List Base) :=
+  match kmap[κ]? with
+  | .none    => fail s!"Unknown horn variable '{κ}'." -- shouldn't occur?
+  | .some bs => pure bs
 
 -- an unrefined base type.
 def rawBase (b : Base) : CT Ty := do
   let x ← freshVar
   pure $ .refined b (.known x $ .bool true)
 
--- get a constant's type.
+-- make the type for a constant
 def rawConst : Const → CT Ty
   | .int i => do
     let var ← freshVar
@@ -140,7 +176,7 @@ def rawConst : Const → CT Ty
       | x, .refined b (.known v p) => .refined b (.known v $ .bin .and p (.bin .eq (.var v) (.var x)))
       | _, t => t
 
-    pure $ self v (← (← read).lookup v)
+    pure $ self v (← (← CT.ctx).lookup v)
 
 def expectErr (ex : Core.Ty ⊕ String) (got : Core.Ty) : CT α :=
   let ex :=
@@ -186,6 +222,7 @@ where
     | .int i => .num i
     | .bool b => .bool b
 
+-- instantiate a possible hole to horn variable application.
 def inst : Core.Ty → Core.Ty → Core.Ty
   | s@(.refined b₀ .hole), t@(.refined b₁ (.known _ _)) =>
     if b₀ == b₁
@@ -214,7 +251,7 @@ where
 
   -- standard typechecking for predicates
   checkPred : Predicate → CT Core.Ty
-    | .var x  => do (← read).lookup x
+    | .var x  => do (← CT.ctx).lookup x
     | .bool _ => Core.rawBase .bool
     | .num _  => Core.rawBase .int
     | .cond c t? f? => do
@@ -241,7 +278,7 @@ where
           Ctx.withVar x s₀ (decompose ps t)
         | _, _ => fail "Expected more arguments." -- TODO: better error reporting here
 
-      decompose ps (← (← read).lookup f)
+      decompose ps (← (← CT.ctx).lookup f)
     | .not p => isType p (.inl .bool) *> Core.rawBase .bool
     | .bin .plus l r | .bin .sub l r | .bin .mul l r | .bin .div l r => do
       let _ ← isType l (.inl .int)
@@ -260,7 +297,7 @@ where
         Core.expectErr (.inl (← Core.rawBase t)) (← Core.rawBase t')
 
       Core.rawBase .bool
-    | _ => panic! "bing" -- TODO: i don't like this
+    | .horn _ _ => Core.rawBase .bool
 
   -- check that a predicate is of a specific base type or that a predicate is a base type.
   isType : Predicate → (Base ⊕ String) → CT Base
@@ -296,20 +333,29 @@ partial def subtype : Core.Ty → Core.Ty → CT VC.Constr
 
 infixl:40 " ≺: " => subtype
 
+-- produce a template (a type without holes) from a type
 def fresh : Core.Ty → CT Core.Ty
   | .refined b .hole => do
     let v ← freshVar
     let κ ← freshVar (pre := "__k")
 
-    -- TODO: swap over to state (again) and record the kvar with the signature in some hashmap or something.
-    --       atp go back to fresh using a nat, might as well
-    let horn : Predicate := .horn κ ((← read).toList.map (.var ·.fst))
+    let (vars, bs) ← toBaseList (← CT.ctx).toList
+    let horn : Predicate := .horn κ vars
+    modify (λ (ctx, kmap, n) => (ctx, kmap.push κ bs, n))
+
     pure $ .refined b (.known v horn)
   | t@(.refined _ _) => pure t
   | .arrow x s t => do
     let s ← fresh s
     let t ← Ctx.withVar x s (fresh t)
     pure $ .arrow x s t
+where
+  -- take a context and split it into a list of its vars and the base types paired with each one.
+  toBaseList : List (String × Core.Ty) → CT (List Const × List Base)
+    | [] => pure ([], [])
+    | (x, .refined b _) :: rest => (λ (l, r) => (.var x :: l, b :: r)) <$> toBaseList rest
+    | (x, t) :: _ =>
+      fail ∘ toString $ "Expected a refined base type variable when creating a horn variable, but got:" ++ nest 2 ("\n" ++ s!"'{x}' ~ {repr t}.")
 
 -- the main typechecking algorithm
 mutual
@@ -317,7 +363,7 @@ mutual
   partial def synth : Core.Term → CT (VC.Constr × Core.Ty)
     | .const c => do pure (VC.trueConstr, ← rawConst c)
     | .annot e s => do
-      let t := s ▹ (← fresh s)
+      let t := s ▹ (← Ctx.withEmpty (fresh s))
       let _ ← wellformed? t
       let c ← check e t
       pure (c, t)
@@ -340,7 +386,7 @@ mutual
       let c₂ ← Ctx.withVar x s (check e₂ t)
       pure $ c₁ & (toAll x s c₂)
     | .bind true x (.annot e₁ s) e₂, t₂ => do
-      let t₁ := s ▹ (← fresh s)
+      let t₁ := s ▹ (← Ctx.withEmpty (fresh s))
       let _ ← wellformed? t₁
 
       let c₁ ← Ctx.withVar x t₁ (check e₁ t₁)
@@ -363,5 +409,23 @@ mutual
       pure $ c₁ & c₂
 
 end
+
+-- turn a list of declarations into a single, chained let-expression
+def declsToExpr : List Core.Decl → List Core.Sig → Term
+  | [], _ => unreachable!
+  | [ (x, v) ], sigs =>
+    match sigs.find? (·.fst == x) with
+    | .none        => .bind false x v (.const $ .int 0)
+    | .some (_, t) => .bind false x (.annot v t) (.const $ .int 0)
+  | (x, v) :: rest, sigs =>
+    match sigs.find? (·.fst == x) with
+    | .none        => .bind false x v $ declsToExpr rest sigs
+    | .some (_, t) => .bind false x (.annot v t) $ declsToExpr rest sigs
+
+def Program.toZ3 : Program → Checker Z3.Program
+  | ⟨ n, sigs, decls ⟩ => do
+    let prog := declsToExpr decls sigs
+    let (c, _, kmap, _) ← StateT.run (check prog (.refined .int (.known "_" (.bool true)))) (HashMap.ofList sigs, KMap.empty, 0)
+    pure ⟨ n, kmap.toList, c ⟩
 
 end Check

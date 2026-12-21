@@ -1,4 +1,3 @@
-import Zap.Utils
 import Zap.Common
 
 namespace VC
@@ -40,6 +39,7 @@ def ofPred : Predicate → Expr
   | .bin op l r => paren $ repr op ⊕ ofPred l ⊕ ofPred r
   | .cond c t? f? => paren $ "ite" ⊕ ofPred c ⊕ ofPred t? ⊕ ofPred f?
   | .app f ps => paren $ f ⊕ joinSep (ps.map ofPred) " "
+  | .horn κ xs => paren $ κ ⊕ joinSep (xs.map repr) " "
 
 def ofConstr (c : VC.Constr) : Expr :=
   let c := simplify c
@@ -87,6 +87,7 @@ where
 
   aux : VC.Constr → Expr
     | .pred p => ofPred p
+    | .conj c₁ (.conj c₂ c₃) => paren $ "and" ⊕ aux c₁ ⊕ aux c₂ ⊕ aux c₃
     | .conj c₁ c₂ => paren $ "and" ⊕ aux c₁ ⊕ aux c₂
     | .all x b p c => quant "forall" "=>" x b p c
 

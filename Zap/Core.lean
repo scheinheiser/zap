@@ -1,5 +1,4 @@
 -- implemented following [Refinement Types: A Tutorial](https://arxiv.org/pdf/2010.07763)
-import Zap.Utils
 import Zap.Common
 import Zap.VC
 
@@ -17,6 +16,7 @@ open Std Format
 
 inductive Reft where
   | known (v : String) (p : Predicate)
+  | hole
   deriving BEq
 
 inductive Ty where
@@ -27,11 +27,6 @@ inductive Ty where
 inductive Kind where
   | base
   | star
-
-inductive Const where
-  | int  (i : Int)
-  | bool (b : Bool)
-  | var  (v : String)
 
 inductive Term where
   | const (c : Const)
@@ -52,8 +47,10 @@ structure Program where
 instance : Repr Reft where
   reprPrec
     | .known v p, _ => bracket "{ " (v ⊕ "|" ⊕ repr p) " }"
+    | .hole, _ => "{ ★ }"
 
 partial def reprBTy : Ty → Nat → Format
+  | .refined b (.known _ (.bool true)), _ => repr b
   | .refined b r, _ => repr b ++ repr r
   | .arrow x l r, _ => x ++ ":" ++ reprBTy l 0 ⊕ "→" ⊕ reprBTy r 0
 
@@ -64,12 +61,6 @@ instance : Repr Kind where
   reprPrec
     | .base, _ => "B"
     | .star, _ => "*"
-
-instance : Repr Const where
-  reprPrec
-    | .int i,  _ => repr i
-    | .bool b, _ => repr b
-    | .var v,  _ => v
 
 def reprBTerm : Term → Nat → Format
   | .const c, _ => repr c
@@ -109,8 +100,8 @@ def fail (s : String) : CT α :=
     "[ERROR]:" ++ Std.Format.nest 2 ("\n" ++ s)
 
 -- fresh var generator
-def fresh : CT String := do
-  pure s!"__t{(← read).size}"
+def freshVar (pre := "__t") : CT String := do
+  pure s!"{pre}{(← read).size}"
 
 def Ctx.empty : Ctx := HashMap.emptyWithCapacity
 def Ctx.push : Ctx → String → Ty → Ctx := HashMap.insert
@@ -127,16 +118,16 @@ def Ctx.withVar (x : String) (t : Ty) (action : CT α) : CT α :=
 
 -- an unrefined base type.
 def rawBase (b : Base) : CT Ty := do
-  let x ← fresh
+  let x ← freshVar
   pure $ .refined b (.known x $ .bool true)
 
 -- get a constant's type.
 def rawConst : Const → CT Ty
   | .int i => do
-    let var ← fresh
+    let var ← freshVar
     pure $ .refined .int (.known var (.bin .eq (.num i) (.var var)))
   | .bool b => do
-    let var ← fresh
+    let var ← freshVar
     let p :=
       if b
       then .var var
@@ -166,7 +157,7 @@ namespace Check
 open Std Format Core
 
 -- substitute a variable within a type
-partial def sub : Core.Ty → String → Core.Const → Core.Ty
+partial def sub : Core.Ty → String → Const → Core.Ty
   | .arrow x s t, y, z =>
     if x == y
     then .arrow y (sub s x z) t
@@ -175,8 +166,9 @@ partial def sub : Core.Ty → String → Core.Const → Core.Ty
     if v == y
     then .refined b (.known v p)
     else .refined b (.known v $ subP p y z)
+  | t, _, _ => t
 where
-  subP : Predicate → String → Core.Const → Predicate
+  subP : Predicate → String → Const → Predicate
     | .bool b, _, _ => .bool b
     | .num n, _, _ => .num n
     | .var x, y, z =>
@@ -187,22 +179,30 @@ where
     | .bin b l r, y, z    => .bin b (subP l y z) (subP r y z)
     | .cond c t? f?, y, z => .cond (subP c y z) (subP t? y z) (subP f? y z)
     | .app f ps, y, z     => .app f (ps.map (subP · y z))
+    | .horn κ xs, y, z    => .horn κ (xs.map (λ | .var x => if x == y then z else .var x | x => x))
 
-  toPred : Core.Const → Predicate
+  toPred : Const → Predicate
     | .var v => .var v
     | .int i => .num i
     | .bool b => .bool b
 
--- turn a given variable, type and constraint to a universal constraint
-def toAll : String → Core.Ty → VC.Constr → VC.Constr
-  | x₁, .refined b (.known x₂ p), c => .all x₁ b (sub.subP p x₂ (.var x₁)) c
-  | _, _, c => c
+def inst : Core.Ty → Core.Ty → Core.Ty
+  | s@(.refined b₀ .hole), t@(.refined b₁ (.known _ _)) =>
+    if b₀ == b₁
+    then t
+    else s
+  | .arrow x s₀ t₀, .arrow y s₁ t₁ =>
+    .arrow x (inst s₀ (sub s₁ y (.var x))) (inst t₀ (sub t₁ y (.var x)))
+  | s, _ => s
+
+infixl:40 " ▹ " => inst
 
 -- check if a type is wellformed.
 partial def wellformed? : Core.Ty → CT Core.Kind
   | .refined bt (.known x p) => do
     let _ ← bool? <$> Ctx.withVar x (← Core.rawBase bt) (checkPred p)
     pure .base
+  | .refined _ .hole => pure .base
   | .arrow x s t => do
     let _ ← wellformed? s
     let _ ← Ctx.withVar x s (wellformed? t)
@@ -210,7 +210,7 @@ partial def wellformed? : Core.Ty → CT Core.Kind
 where
   bool? : Core.Ty → CT Unit
     | .refined .bool _ => pure ()
-    | t => do Core.expectErr (.inl $ ← Core.rawBase .bool) t
+    | t => do Core.expectErr (.inl (← Core.rawBase .bool)) t
 
   -- standard typechecking for predicates
   checkPred : Predicate → CT Core.Ty
@@ -260,6 +260,7 @@ where
         Core.expectErr (.inl (← Core.rawBase t)) (← Core.rawBase t')
 
       Core.rawBase .bool
+    | _ => panic! "bing" -- TODO: i don't like this
 
   -- check that a predicate is of a specific base type or that a predicate is a base type.
   isType : Predicate → (Base ⊕ String) → CT Base
@@ -274,6 +275,11 @@ where
       match ← checkPred p with
       | .refined b _ => pure b
       | t => Core.expectErr (.inr s) t
+
+-- turn a given variable, type and constraint to a universal constraint
+def toAll : String → Core.Ty → VC.Constr → VC.Constr
+  | x₁, .refined b (.known x₂ p), c => .all x₁ b (sub.subP p x₂ (.var x₁)) c
+  | _, _, c => c
 
 -- checks if t₁ is a subtype of t₂
 partial def subtype : Core.Ty → Core.Ty → CT VC.Constr
@@ -290,12 +296,28 @@ partial def subtype : Core.Ty → Core.Ty → CT VC.Constr
 
 infixl:40 " ≺: " => subtype
 
+def fresh : Core.Ty → CT Core.Ty
+  | .refined b .hole => do
+    let v ← freshVar
+    let κ ← freshVar (pre := "__k")
+
+    -- TODO: swap over to state (again) and record the kvar with the signature in some hashmap or something.
+    --       atp go back to fresh using a nat, might as well
+    let horn : Predicate := .horn κ ((← read).toList.map (.var ·.fst))
+    pure $ .refined b (.known v horn)
+  | t@(.refined _ _) => pure t
+  | .arrow x s t => do
+    let s ← fresh s
+    let t ← Ctx.withVar x s (fresh t)
+    pure $ .arrow x s t
+
 -- the main typechecking algorithm
 mutual
 
   partial def synth : Core.Term → CT (VC.Constr × Core.Ty)
     | .const c => do pure (VC.trueConstr, ← rawConst c)
-    | .annot e t => do
+    | .annot e s => do
+      let t := s ▹ (← fresh s)
       let _ ← wellformed? t
       let c ← check e t
       pure (c, t)
@@ -317,7 +339,10 @@ mutual
       let (c₁, s) ← synth e₁
       let c₂ ← Ctx.withVar x s (check e₂ t)
       pure $ c₁ & (toAll x s c₂)
-    | .bind true x (.annot e₁ t₁) e₂, t₂ => do
+    | .bind true x (.annot e₁ s) e₂, t₂ => do
+      let t₁ := s ▹ (← fresh s)
+      let _ ← wellformed? t₁
+
       let c₁ ← Ctx.withVar x t₁ (check e₁ t₁)
       let c₂ ← Ctx.withVar x t₁ (check e₂ t₂)
       pure $ c₁ & c₂
@@ -325,7 +350,7 @@ mutual
     | .«if» c t? f?, t => do
       -- t? can only occur when c is true, hence why we add that info to the context with y (a dummy variable, it could be any type)
       -- we do the same thing for f?, but with c as false
-      let y ← fresh
+      let y ← freshVar
       let _ ← check (.const c) (← Core.rawBase .bool)
       let refine := (.refined .int $ .known y ·)
 

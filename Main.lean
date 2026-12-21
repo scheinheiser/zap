@@ -8,17 +8,22 @@ open Core
 -- int expected :: { x : Int | x ≥ 0 } → { v : Int | x < v }
 -- rec expected :: { v : Int | 0 ≤ v ∧ 5 ≤ v }
 -- abs expected :: x:Int → { v : Int | 0 ≤ v ∧ x ≤ v }
+-- unknown abs expected :: x:Int → { v : Int | * }
+-- assert ty :: { b : Bool | b } → Int
 -- add :: x:Int → y:Int → { v : Int | v = x + y }
--- sub :: x:Int → y:Int → { v : Int | v = x - y }
+-- sub :: x:Int → y:Int → Int[ * ]
 -- leq :: x:Int → y:Int → { v : Bool | v = x ≤ y }
 def _bool_expected_ty : CT Core.Ty := do pure $ .arrow "x" (← Core.rawBase .bool) (.refined .bool (.known "b" (.bin .eq (.var "b") (.not (.var "x")))))
 def _int_expected_ty : CT Core.Ty := do pure $ .arrow "_" (.refined .int (.known "x" $ .bin .geq (.var "x") (.num 0))) (.refined .int (.known "v" $ .bin .lt (.var "x") (.var "v")))
 def _rec_expected_ty : CT Core.Ty := do pure $ .refined .int (.known "v" $ .bin .and (.bin .leq (.num 0) (.var "v")) (.bin .leq (.num 5) (.var "v")))
 def _abs_expected_ty : CT Core.Ty := do pure $ .arrow "x" (← Core.rawBase .int) (.refined .int (.known "v" $ .bin .and (.bin .leq (.num 0) (.var "v")) (.bin .leq (.var "x") (.var "v"))))
+def _unknown_abs_expected_ty : CT Core.Ty := do Check.fresh $ .arrow "x" (← Core.rawBase .int) (.refined .int .hole)
+def _assert_ty : CT Core.Ty := do pure $ .arrow "_" (.refined .bool (.known "b" $ .var "b")) (← Core.rawBase .int)
 def add_ty : CT Core.Ty := do pure $ .arrow "x" (← Core.rawBase .int) (.arrow "y" (← Core.rawBase .int) $ .refined .int (.known "v" $ .bin .eq (.var "v") (.bin .plus (.var "x") (.var "y"))))
 def sub_ty : CT Core.Ty := do pure $ .arrow "_x" (← Core.rawBase .int) (.arrow "y" (← Core.rawBase .int) $ .refined .int (.known "v" $ .bin .eq (.var "v") (.bin .sub (.var "_x") (.var "y"))))
 def leq_ty : CT Core.Ty := do pure $ .arrow "x" (← Core.rawBase .int) (.arrow "y" (← Core.rawBase .int) $ .refined .bool (.known "v" $ .bin .eq (.var "v") (.bin .leq (.var "x") (.var "y"))))
 def geq_ty : CT Core.Ty := do pure $ .arrow "x" (← Core.rawBase .int) (.arrow "y" (← Core.rawBase .int) $ .refined .bool (.known "v" $ .bin .eq (.var "v") (.bin .geq (.var "x") (.var "y"))))
+def main_expected_ty : CT Core.Ty := do pure $ .arrow "y" (← Core.rawBase .int) (← Core.rawBase .int)
 
 def testExprs : CT Z3.Expr := do
   -- λ x. let one = 1 in add x one
@@ -52,7 +57,13 @@ def testExprs : CT Z3.Expr := do
             (.const $ .var "x")
             (.app (.app (.const $ .var "sub") (.int 0)) (.var "x"))
 
-  match ReaderT.run (Check.check _absexpr (← _abs_expected_ty)) ([("add", ← add_ty), ("sub", ← sub_ty), ("leq", ← leq_ty), ("geq", ← geq_ty)] |> HashMap.ofList) with
+  let _mainexpr : Core.Term :=
+    .lam "y" $
+      .bind false "z" (.app (.const $ .var "abs") (.var "y")) $
+        .bind false "c" (.app (.app (.const $ .var "leq") (.int 0)) (.var "z")) $
+          .app (.const $ .var "assert") (.var "c")
+
+  match ReaderT.run (Check.check _mainexpr (← main_expected_ty)) ([("add", ← add_ty), ("sub", ← sub_ty), ("leq", ← leq_ty), ("geq", ← geq_ty), ("abs", ← _unknown_abs_expected_ty), ("assert", ← _assert_ty)] |> HashMap.ofList) with
   | .ok c => pure (Z3.ofConstr c)
   | .error e => fail e
 
@@ -60,3 +71,5 @@ def main : IO Unit :=
   match ReaderT.run testExprs Ctx.empty with
   | .ok c => IO.println c
   | .error e => IO.println e
+
+#eval ReaderT.run (do let t ← _unknown_abs_expected_ty ; (t ▹ ·) <$> Check.fresh t) Ctx.empty

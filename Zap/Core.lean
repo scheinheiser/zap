@@ -6,11 +6,6 @@ import Zap.VC
 import Std.Data.HashMap
 open Std (HashMap)
 
--- for convenience later on.
-instance : Functor (Prod α) where
-  map
-    | f, (x, y) => (x, f y)
-
 def StateT.modify [Monad m] (f : σ → σ): StateT σ m Unit := do
   set $ f (← get)
 
@@ -222,7 +217,7 @@ where
     | .int i => .num i
     | .bool b => .bool b
 
--- instantiate a possible hole to horn variable application.
+-- instantiate a possible hole to a concrete type
 def inst : Core.Ty → Core.Ty → Core.Ty
   | s@(.refined b₀ .hole), t@(.refined b₁ (.known _ _)) =>
     if b₀ == b₁
@@ -340,10 +335,9 @@ def fresh : Core.Ty → CT Core.Ty
     let κ ← freshVar (pre := "__k")
 
     let (vars, bs) ← toBaseList (← CT.ctx).toList
-    let horn : Predicate := .horn κ vars
-    modify (λ (ctx, kmap, n) => (ctx, kmap.push κ bs, n))
+    modify (λ (ctx, kmap, n) => (ctx, kmap.push κ (b :: bs), n))
 
-    pure $ .refined b (.known v horn)
+    pure $ .refined b (.known v (.horn κ (.var v :: vars)))
   | t@(.refined _ _) => pure t
   | .arrow x s t => do
     let s ← fresh s

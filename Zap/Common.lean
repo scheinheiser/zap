@@ -69,3 +69,5 @@ instance : Repr Base where
   reprPrec
     | .int, _ => "Int"
     | .bool, _ => "Bool"
+
+def pAnd : Predicate → Predicate → Predicate := .bin .and

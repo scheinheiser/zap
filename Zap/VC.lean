@@ -1,4 +1,5 @@
 import Zap.Common
+import Zap.Utils
 
 namespace VC
 
@@ -36,7 +37,7 @@ structure Program where
   kmap   : List (String × List Base)
   constr : VC.Constr
 
-def rule (e : Expr) : Expr := paren $ "rule" ⊕ e
+def assert (e : Expr) : Expr := paren $ "assert" ⊕ e
 def comment : Format → Format := (";" ⊕ ·)
 
 def ofPred : Predicate → Expr
@@ -44,6 +45,14 @@ def ofPred : Predicate → Expr
   | .bool b => repr b
   | .num n => repr n
   | .not p => paren $ "not" ⊕ ofPred p
+  | .bin op l₀@(.bin op₀ l r) r₀ =>
+    if op == op₀
+    then paren $ repr op ⊕ ofPred l ⊕ ofPred r ⊕ ofPred r₀
+    else paren $ repr op ⊕ ofPred l₀ ⊕ ofPred r₀
+  | .bin op l r₀@(.bin op₀ l₀ r) =>
+    if op == op₀
+    then paren $ repr op ⊕ ofPred l ⊕ ofPred l₀ ⊕ ofPred r
+    else paren $ repr op ⊕ ofPred l ⊕ ofPred r₀
   | .bin op l r => paren $ repr op ⊕ ofPred l ⊕ ofPred r
   | .cond c t? f? => paren $ "ite" ⊕ ofPred c ⊕ ofPred t? ⊕ ofPred f?
   | .app f ps => paren $ f ⊕ joinSep (ps.map ofPred) " "
@@ -52,16 +61,16 @@ def ofPred : Predicate → Expr
 def ofKMap : List (String × (List Base)) → Expr
   | [] => ""
   | (κ, bs) :: rest =>
-    paren ("declare-rel" ⊕ κ ⊕ ofBaseList bs) ++ "\n" ++ ofKMap rest
+    paren ("declare-fun" ⊕ κ ⊕ ofBaseList bs) ++ "\n" ++ ofKMap rest
 where
   ofBaseList : List Base → Expr
-    | [] => "()"
-    | bs => paren (joinSep (bs.map repr) " ")
+    | [] => "Bool"
+    | bs => paren (joinSep (bs.map repr) " ") ⊕ "Bool"
 
-def ofConstr (c : VC.Constr) : Expr :=
+partial def ofConstr (c : VC.Constr) : Expr :=
   let c := simplify c
   let info := comment $ repr c
-  let expr := List.map (rule ∘ aux) ∘ flatten $ c
+  let expr := List.map (assert ∘ aux) ∘ flatten $ c
   info ++ "\n" ++ joinSep expr "\n"
 where
   -- reduce the size of a constraint by simplifying the logic
@@ -105,6 +114,8 @@ where
     | .bin .div (.num l) (.num r) => .num (l / r)
     | p => p
 
+  -- z3 doesn't like conjunctions of quantifiers
+  -- flatten out conjunctions of quantifiers or quantified conjunctions to a set of quantifiers
   flatten : VC.Constr → List VC.Constr
     | .conj l@(.all _ _ _ _) r@(.all _ _ _ _) => flatten l ++ flatten r
     | .all x b p (.conj l r) =>
@@ -112,20 +123,29 @@ where
     | .all x b p c => (flatten c).map (λ c => .all x b p c)
     | c => [ c ]
 
+  -- turn a constraint to .smt2 code
   aux : VC.Constr → Expr
     | .pred p => ofPred p
     | .conj c₁ (.conj c₂ c₃) => paren $ "and" ⊕ aux c₁ ⊕ aux c₂ ⊕ aux c₃
     | .conj c₁ c₂ => paren $ "and" ⊕ aux c₁ ⊕ aux c₂
-    | .all x b p c => quant "forall" "=>" x b p c
+    | .all x b p c =>
+      -- remove any nested quantifiers. i'd do this earlier but the datatypes don't permit it
+      let rec wham
+        | .all x b p c, acc => wham c (((x, b), p) :: acc)
+        | c, acc => (c, acc)
+      let (c, (vars, ps)) := (·.unzip) <$> wham c []
+      quant ((x, b) :: vars) (ps.foldr pAnd p) c
 
-  quant : String → String → String → Base → Predicate → VC.Constr → Expr
-    | quant, connector, x, b, p, c => paren $ quant ⊕ nest 1 ((paren ∘ paren) (x ⊕ repr b) ++ "\n" ++ paren (connector ⊕ ofPred p ⊕ aux c))
+  quant : List (String × Base) → Predicate → VC.Constr → Expr
+    | x, p, c => paren $ "forall" ⊕ nest 1 (paren (joinSep (x.map (λ (x, b) => paren $ x ⊕ repr b)) " ") ++ "\n" ++ paren ("=>" ⊕ ofPred p ⊕ aux c))
 
 def Program.ofProgram (p : Program) : Expr :=
   comment s!"generated from {p.name}.zap"
   ++ "\n"   ++ "(set-logic HORN)"
-  ++ "\n\n" ++ ofKMap p.kmap
-  ++ "\n"   ++ ofConstr p.constr
+  ++ "\n\n" ++ header "horn variables"      ++ ofKMap p.kmap
+  ++ "\n"   ++ header "program constraints" ++ ofConstr p.constr
   ++ "\n\n" ++ "(check-sat)"
+where
+  header (msg : String) := comment s!"=============== {msg} ===============\n"
 
 end Z3

@@ -29,13 +29,30 @@ inductive Predicate where
 inductive Base where
   | int
   | bool
+  | var (v : String)
   deriving BEq
+
+inductive Kind where
+  | base
+  | star
+  deriving BEq
+
+instance : Repr Kind where
+  reprPrec
+    | .base, _ => "B"
+    | .star, _ => "★"
 
 instance : Repr Const where
   reprPrec
     | .int i,  _ => repr i
     | .bool b, _ => repr b
     | .var v,  _ => v
+
+instance : Repr Base where
+  reprPrec
+    | .int, _ => "Int"
+    | .bool, _ => "Bool"
+    | .var v, _ => v
 
 instance : Repr Bin where
   reprPrec
@@ -64,10 +81,5 @@ def reprBPred : Predicate → Nat → Format
 
 instance : Repr Predicate where
   reprPrec := reprBPred
-
-instance : Repr Base where
-  reprPrec
-    | .int, _ => "Int"
-    | .bool, _ => "Bool"
 
 def pAnd : Predicate → Predicate → Predicate := .bin .and

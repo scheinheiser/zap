@@ -115,7 +115,7 @@ where
     | p => p
 
   -- z3 doesn't like conjunctions of quantifiers
-  -- flatten out conjunctions of quantifiers or quantified conjunctions to a set of quantifiers
+  -- flatten out conjunctions of quantifiers or quantified conjunctions to a list of quantifiers
   flatten : VC.Constr → List VC.Constr
     | .conj l@(.all _ _ _ _) r@(.all _ _ _ _) => flatten l ++ flatten r
     | .all x b p (.conj l r) =>
